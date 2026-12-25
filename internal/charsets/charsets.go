@@ -41,6 +41,10 @@ func FindEncoding(content []byte) (enc encoding.Encoding, name string) {
 }
 
 func prescan(content []byte) (e encoding.Encoding, name string) {
+	// An HTML meta tag requires a literal '<', even in otherwise plain text.
+	if bytes.IndexByte(content, '<') < 0 {
+		return nil, ""
+	}
 	z := html.NewTokenizer(bytes.NewReader(content))
 	for {
 		switch z.Next() {

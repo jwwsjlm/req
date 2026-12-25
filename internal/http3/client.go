@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"net/textproto"
@@ -147,27 +146,19 @@ func (c *ClientConn) setupConn() error {
 	b := make([]byte, 0, 64)
 	b = quicvarint.Append(b, streamTypeControlStream)
 	// send the SETTINGS frame
-	b = (&settingsFrame{
+	settings := settingsFrame{
 		Datagram:            c.enableDatagrams,
 		ExtendedConnect:     c.enableExtendedConnect,
 		Other:               c.additionalSettings,
 		MaxFieldSectionSize: int64(c.maxResponseHeaderBytes),
-	}).Append(b)
+	}
+	typeLen := len(b)
+	b = settings.Append(b)
 	if c.conn.qlogger != nil {
-		sf := qlog.SettingsFrame{
-			MaxFieldSectionSize: int64(c.maxResponseHeaderBytes),
-			Other:               maps.Clone(c.additionalSettings),
-		}
-		if c.enableDatagrams {
-			sf.Datagram = pointer(true)
-		}
-		if c.enableExtendedConnect {
-			sf.ExtendedConnect = pointer(true)
-		}
 		c.conn.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: str.StreamID(),
-			Raw:      qlog.RawInfo{Length: len(b)},
-			Frame:    qlog.Frame{Frame: sf},
+			Raw:      qlog.RawInfo{Length: len(b) - typeLen, PayloadLength: settings.payloadLen()},
+			Frame:    qlog.Frame{Frame: settings.qlog(settings.Datagram, settings.ExtendedConnect)},
 		})
 	}
 	_, err = str.Write(b)

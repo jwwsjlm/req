@@ -1978,31 +1978,9 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 		return nil, errNilRequestURL
 	}
 
-	host := req.Host
-	if host == "" {
-		host = req.URL.Host
-	}
-	host, err := httpguts.PunycodeHostPort(host)
+	host, path, err := header.RequestTarget(req, "http2", false)
 	if err != nil {
 		return nil, err
-	}
-	if !httpguts.ValidHostHeader(host) {
-		return nil, errors.New("http2: invalid Host header")
-	}
-
-	var path string
-	if req.Method != "CONNECT" {
-		path = req.URL.RequestURI()
-		if !validPseudoPath(path) {
-			orig := path
-			path = strings.TrimPrefix(path, req.URL.Scheme+"://"+host)
-			if !validPseudoPath(path) {
-				if req.URL.Opaque != "" {
-					return nil, fmt.Errorf("invalid request :path %q from URL.Opaque = %q", orig, req.URL.Opaque)
-				}
-				return nil, fmt.Errorf("invalid request :path %q", orig)
-			}
-		}
 	}
 
 	// Check for any invalid headers+trailers and return an error before we
@@ -2016,138 +1994,53 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 	}
 
 	enumerateHeaders := func(f func(name, value string)) {
-		var writeHeader func(name string, value ...string)
-		var kvs []header.KeyValues
-		sort := false
+		fields := header.FieldWriter{Emit: f, Order: req.Header[header.PseudoHeaderOderKey]}
+		fields.Add(":authority", host)
+		method := req.Method
+		if method == "" {
+			method = http.MethodGet
+		}
+		fields.Add(":method", method)
+		if req.Method != http.MethodConnect {
+			fields.Add(":path", path)
+			fields.Add(":scheme", req.URL.Scheme)
+		}
+		fields.Flush()
 
-		if req.Header != nil && len(req.Header[header.PseudoHeaderOderKey]) > 0 {
-			writeHeader = func(name string, value ...string) {
-				kvs = append(kvs, header.KeyValues{
-					Key:    name,
-					Values: value,
-				})
-			}
-			sort = true
-		} else {
-			writeHeader = func(name string, value ...string) {
-				for _, v := range value {
-					f(name, v)
-				}
-			}
-		}
-
-		// 8.1.2.3 Request Pseudo-Header Fields
-		// The :path pseudo-header field includes the path and query parts of the
-		// target URI (the path-absolute production and optionally a '?' character
-		// followed by the query production, see Sections 3.3 and 3.4 of
-		// [RFC3986]).
-		writeHeader(":authority", host)
-		m := req.Method
-		if m == "" {
-			m = http.MethodGet
-		}
-		writeHeader(":method", m)
-		if req.Method != "CONNECT" {
-			writeHeader(":path", path)
-			writeHeader(":scheme", req.URL.Scheme)
-		}
-		if sort {
-			header.SortKeyValues(kvs, req.Header[header.PseudoHeaderOderKey])
-			for _, kv := range kvs {
-				for _, v := range kv.Values {
-					f(kv.Key, v)
-				}
-			}
-		}
-
-		if req.Header != nil && len(req.Header[header.HeaderOderKey]) > 0 {
-			sort = true
-			kvs = nil
-			writeHeader = func(name string, value ...string) {
-				kvs = append(kvs, header.KeyValues{
-					Key:    name,
-					Values: value,
-				})
-			}
-		} else {
-			sort = false
-			writeHeader = func(name string, value ...string) {
-				for _, v := range value {
-					f(name, v)
-				}
-			}
-		}
-
+		fields.Order = req.Header[header.HeaderOderKey]
 		if trailers != "" {
-			writeHeader("trailer", trailers)
+			fields.Add("trailer", trailers)
 		}
 
 		var didUA bool
 		for k, vv := range req.Header {
 			if header.IsExcluded(k) {
 				continue
-			} else if ascii.EqualFold(k, "user-agent") {
-				// Match Go's http1 behavior: at most one
-				// User-Agent. If set to nil or empty string,
-				// then omit it. Otherwise if not mentioned,
-				// include the default (below).
+			}
+			switch {
+			case ascii.EqualFold(k, "user-agent"):
+				// Use only the first value. An explicit empty value suppresses the default.
 				didUA = true
-				if len(vv) < 1 {
+				if len(vv) == 0 || vv[0] == "" {
 					continue
 				}
 				vv = vv[:1]
-				if vv[0] == "" {
-					continue
-				}
-			} else if ascii.EqualFold(k, "cookie") {
+			case ascii.EqualFold(k, "cookie"):
+				// Split cookie pairs for HPACK compression (RFC 7540 §8.1.2.5).
 				var vals []string
-				// Per 8.1.2.5 To allow for better compression efficiency, the
-				// Cookie header field MAY be split into separate header fields,
-				// each with one or more cookie-pairs.
 				for _, v := range vv {
-					for {
-						p := strings.IndexByte(v, ';')
-						if p < 0 {
-							break
-						}
-						vals = append(vals, v[:p])
-						// writeHeader("cookie", v[:p])
-						p++
-						// strip space after semicolon if any.
-						for p+1 <= len(v) && v[p] == ' ' {
-							p++
-						}
-						v = v[p:]
-					}
-					if len(v) > 0 {
-						vals = append(vals, v)
-						// writeHeader("cookie", v)
+					for v != "" {
+						pair, rest, _ := strings.Cut(v, ";")
+						vals = append(vals, pair)
+						v = strings.TrimLeft(rest, " ")
 					}
 				}
-				writeHeader("cookie", vals...)
+				fields.AddValues("cookie", vals)
 				continue
 			}
-
-			writeHeader(k, vv...)
+			fields.AddValues(k, vv)
 		}
-		if shouldSendReqContentLength(req.Method, contentLength) {
-			writeHeader("content-length", strconv.FormatInt(contentLength, 10))
-		}
-		if addGzipHeader {
-			writeHeader("accept-encoding", "gzip")
-		}
-		if !didUA {
-			writeHeader("user-agent", header.DefaultUserAgent)
-		}
-
-		if sort {
-			header.SortKeyValues(kvs, req.Header[header.HeaderOderKey])
-			for _, kv := range kvs {
-				for _, v := range kv.Values {
-					f(kv.Key, v)
-				}
-			}
-		}
+		fields.Finish(req.Method, contentLength, addGzipHeader, didUA)
 	}
 
 	// Do a first pass over the headers counting bytes to ensure
@@ -2204,28 +2097,6 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 	}
 
 	return cc.hbuf.Bytes(), nil
-}
-
-// shouldSendReqContentLength reports whether the http2.Transport should send
-// a "content-length" request header. This logic is basically a copy of the net/http
-// transferWriter.shouldSendContentLength.
-// The contentLength is the corrected contentLength (so 0 means actually 0, not unknown).
-// -1 means unknown.
-func shouldSendReqContentLength(method string, contentLength int64) bool {
-	if contentLength > 0 {
-		return true
-	}
-	if contentLength < 0 {
-		return false
-	}
-	// For zero bodies, whether we send a content-length depends on the method.
-	// It also kinda doesn't matter for http2 either way, with END_STREAM.
-	switch method {
-	case "POST", "PUT", "PATCH":
-		return true
-	default:
-		return false
-	}
 }
 
 // requires cc.wmu be held.
@@ -2548,24 +2419,6 @@ func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
 	return nil
 }
 
-// foreachHeaderElement splits v according to the "#rule" construction
-// in RFC 7230 section 7 and calls fn for each non-empty element.
-func foreachHeaderElement(v string, fn func(string)) {
-	v = textproto.TrimString(v)
-	if v == "" {
-		return
-	}
-	if !strings.Contains(v, ",") {
-		fn(v)
-		return
-	}
-	for _, f := range strings.Split(v, ",") {
-		if f = textproto.TrimString(f); f != "" {
-			fn(f)
-		}
-	}
-}
-
 // may return error types nil, or ConnectionError. Any other error value
 // is a StreamError of type ErrCodeProtocol. The returned error in that case
 // is the detail.
@@ -2604,9 +2457,11 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 				t = make(http.Header)
 				res.Trailer = t
 			}
-			foreachHeaderElement(hf.Value, func(v string) {
-				t[canonicalHeader(v)] = nil
-			})
+			for v := range strings.SplitSeq(hf.Value, ",") {
+				if v = textproto.TrimString(v); v != "" {
+					t[canonicalHeader(v)] = nil
+				}
+			}
 		} else {
 			vv := header[key]
 			if vv == nil && len(strs) > 0 {

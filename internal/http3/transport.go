@@ -11,12 +11,12 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	"golang.org/x/net/http/httpguts"
 
+	reqheader "github.com/jwwsjlm/req/v3/internal/header"
 	"github.com/jwwsjlm/req/v3/internal/transport"
 	"github.com/quic-go/quic-go"
 )
@@ -204,7 +204,7 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	if req.Header == nil {
 		return nil, errors.New("http3: nil Request.Header")
 	}
-	if req.Method != "" && !validMethod(req.Method) {
+	if req.Method != "" && !reqheader.ValidMethod(req.Method) {
 		return nil, fmt.Errorf("http3: invalid method %q", req.Method)
 	}
 	for k, vv := range req.Header {
@@ -532,28 +532,6 @@ func hostnameFromURL(url *url.URL) string {
 		return url.Host
 	}
 	return ""
-}
-
-func validMethod(method string) bool {
-	/*
-				     Method         = "OPTIONS"                ; Section 9.2
-		   		                    | "GET"                    ; Section 9.3
-		   		                    | "HEAD"                   ; Section 9.4
-		   		                    | "POST"                   ; Section 9.5
-		   		                    | "PUT"                    ; Section 9.6
-		   		                    | "DELETE"                 ; Section 9.7
-		   		                    | "TRACE"                  ; Section 9.8
-		   		                    | "CONNECT"                ; Section 9.9
-		   		                    | extension-method
-		   		   extension-method = token
-		   		     token          = 1*<any CHAR except CTLs or separators>
-	*/
-	return len(method) > 0 && strings.IndexFunc(method, isNotToken) == -1
-}
-
-// copied from net/http/http.go
-func isNotToken(r rune) bool {
-	return !httpguts.IsTokenRune(r)
 }
 
 // CloseIdleConnections closes any QUIC connections in the transport's pool that are currently idle.

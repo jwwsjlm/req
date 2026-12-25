@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/jwwsjlm/req/v3/internal/dump"
+	"golang.org/x/net/http/httpguts"
 )
 
 func isASCIILetter(b byte) bool {
@@ -275,7 +276,7 @@ func (r *textprotoReader) readMIMEHeader(maxMemory, maxHeaders int64) (textproto
 			return m, protocolError("malformed MIME header line: " + string(kv))
 		}
 		for _, c := range v {
-			if !validHeaderValueByte(c) {
+			if c == 0x7f || c < ' ' && c != '\t' {
 				return m, protocolError("malformed MIME header line: " + string(kv))
 			}
 		}
@@ -355,18 +356,6 @@ func (r *textprotoReader) upcomingHeaderKeys() (n int) {
 
 const toLower = 'a' - 'A'
 
-// validHeaderFieldByte reports whether b is a valid byte in a header
-// field name. RFC 7230 says:
-//
-//	header-field   = field-name ":" OWS field-value OWS
-//	field-name     = token
-//	tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
-//	        "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
-//	token = 1*tchar
-func validHeaderFieldByte(b byte) bool {
-	return int(b) < len(isTokenTable) && isTokenTable[b]
-}
-
 // canonicalMIMEHeaderKey is like CanonicalMIMEHeaderKey but is
 // allowed to mutate the provided byte slice before returning the
 // string.
@@ -385,7 +374,7 @@ func canonicalMIMEHeaderKey(a []byte) (_ string, ok bool) {
 	// See if a looks like a header key. If not, return it unchanged.
 	noCanon := false
 	for _, c := range a {
-		if validHeaderFieldByte(c) {
+		if httpguts.IsTokenRune(rune(c)) {
 			continue
 		}
 		// Don't canonicalize.
@@ -424,32 +413,6 @@ func canonicalMIMEHeaderKey(a []byte) (_ string, ok bool) {
 		return v, true
 	}
 	return string(a), true
-}
-
-// validHeaderValueByte reports whether c is a valid byte in a header
-// field value. RFC 7230 says:
-//
-//	field-content  = field-vchar [ 1*( SP / HTAB ) field-vchar ]
-//	field-vchar    = VCHAR / obs-text
-//	obs-text       = %x80-FF
-//
-// RFC 5234 says:
-//
-//	HTAB           =  %x09
-//	SP             =  %x20
-//	VCHAR          =  %x21-7E
-func validHeaderValueByte(c byte) bool {
-	// mask is a 128-bit bitmap with 1s for allowed bytes,
-	// so that the byte c can be tested with a shift and an and.
-	// If c >= 128, then 1<<c and 1<<(c-64) will both be zero.
-	// Since this is the obs-text range, we invert the mask to
-	// create a bitmap with 1s for disallowed bytes.
-	const mask = 0 |
-		(1<<(0x7f-0x21)-1)<<0x21 | // VCHAR: %x21-7E
-		1<<0x20 | // SP: %x20
-		1<<0x09 // HTAB: %x09
-	return ((uint64(1)<<c)&^(mask&(1<<64-1)) |
-		(uint64(1)<<(c-64))&^(mask>>64)) == 0
 }
 
 // commonHeader interns common header strings.
@@ -502,86 +465,4 @@ func initCommonHeader() {
 	} {
 		commonHeader[v] = v
 	}
-}
-
-// isTokenTable is a copy of net/http/lex.go's isTokenTable.
-// See https://httpwg.github.io/specs/rfc7230.html#rule.token.separators
-var isTokenTable = [127]bool{
-	'!':  true,
-	'#':  true,
-	'$':  true,
-	'%':  true,
-	'&':  true,
-	'\'': true,
-	'*':  true,
-	'+':  true,
-	'-':  true,
-	'.':  true,
-	'0':  true,
-	'1':  true,
-	'2':  true,
-	'3':  true,
-	'4':  true,
-	'5':  true,
-	'6':  true,
-	'7':  true,
-	'8':  true,
-	'9':  true,
-	'A':  true,
-	'B':  true,
-	'C':  true,
-	'D':  true,
-	'E':  true,
-	'F':  true,
-	'G':  true,
-	'H':  true,
-	'I':  true,
-	'J':  true,
-	'K':  true,
-	'L':  true,
-	'M':  true,
-	'N':  true,
-	'O':  true,
-	'P':  true,
-	'Q':  true,
-	'R':  true,
-	'S':  true,
-	'T':  true,
-	'U':  true,
-	'W':  true,
-	'V':  true,
-	'X':  true,
-	'Y':  true,
-	'Z':  true,
-	'^':  true,
-	'_':  true,
-	'`':  true,
-	'a':  true,
-	'b':  true,
-	'c':  true,
-	'd':  true,
-	'e':  true,
-	'f':  true,
-	'g':  true,
-	'h':  true,
-	'i':  true,
-	'j':  true,
-	'k':  true,
-	'l':  true,
-	'm':  true,
-	'n':  true,
-	'o':  true,
-	'p':  true,
-	'q':  true,
-	'r':  true,
-	's':  true,
-	't':  true,
-	'u':  true,
-	'v':  true,
-	'w':  true,
-	'x':  true,
-	'y':  true,
-	'z':  true,
-	'|':  true,
-	'~':  true,
 }

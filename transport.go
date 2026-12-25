@@ -1226,7 +1226,7 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		closeBody(req)
 		return nil, badStringError("unsupported protocol scheme", scheme)
 	}
-	if req.Method != "" && !validMethod(req.Method) {
+	if req.Method != "" && !header.ValidMethod(req.Method) {
 		closeBody(req)
 		return nil, fmt.Errorf("net/http: invalid method %q", req.Method)
 	}
@@ -3330,7 +3330,7 @@ func (pc *persistConn) writeRequest(r *http.Request, w io.Writer, usingProxy boo
 		if closed {
 			return
 		}
-		if closeErr := closeRequestBody(r); closeErr != nil && err == nil {
+		if closeErr := closeBody(r); closeErr != nil && err == nil {
 			err = closeErr
 		}
 	}()
@@ -3520,7 +3520,7 @@ func (pc *persistConn) writeRequest(r *http.Request, w io.Writer, usingProxy boo
 		}
 		if !waitForContinue() {
 			closed = true
-			closeRequestBody(r)
+			closeBody(r)
 			return nil
 		}
 	}

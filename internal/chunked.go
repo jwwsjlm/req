@@ -141,40 +141,16 @@ func readChunkLine(b *bufio.Reader) ([]byte, error) {
 	if len(p) >= maxLineLength {
 		return nil, ErrLineTooLong
 	}
-	p = trimTrailingWhitespace(p)
-	p, err = removeChunkExtension(p)
-	if err != nil {
-		return nil, err
+	for len(p) > 0 && isASCIISpace(p[len(p)-1]) {
+		p = p[:len(p)-1]
 	}
+	// Ignore any chunk extensions.
+	p, _, _ = bytes.Cut(p, []byte(";"))
 	return p, nil
-}
-
-func trimTrailingWhitespace(b []byte) []byte {
-	for len(b) > 0 && isASCIISpace(b[len(b)-1]) {
-		b = b[:len(b)-1]
-	}
-	return b
 }
 
 func isASCIISpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-var semi = []byte(";")
-
-// removeChunkExtension removes any chunk-extension from p.
-// For example,
-//
-//	"0" => "0"
-//	"0;token" => "0"
-//	"0;token=val" => "0"
-//	`0;token="quoted string"` => "0"
-func removeChunkExtension(p []byte) ([]byte, error) {
-	p, _, _ = bytes.Cut(p, semi)
-	// TODO: care about exact syntax of chunk extensions? We're
-	// ignoring and stripping them anyway. For now just never
-	// return an error.
-	return p, nil
 }
 
 // NewChunkedWriter returns a new chunkedWriter that translates writes into HTTP

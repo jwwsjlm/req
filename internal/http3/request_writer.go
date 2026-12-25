@@ -2,13 +2,11 @@ package http3
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -20,7 +18,6 @@ import (
 	"github.com/quic-go/quic-go/qlogwriter"
 
 	"golang.org/x/net/http/httpguts"
-	"golang.org/x/net/http2/hpack"
 	"golang.org/x/net/idna"
 )
 
@@ -89,40 +86,13 @@ func isExtendedConnectRequest(req *http.Request) bool {
 //
 // The returned header fields are only set if doQlog is true.
 func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64, doQlog bool, dumps []*dump.Dumper) ([]qlog.HeaderField, error) {
-	host := req.Host
-	if host == "" {
-		host = req.URL.Host
-	}
-	host, err := httpguts.PunycodeHostPort(host)
+	isExtendedConnect := isExtendedConnectRequest(req)
+	host, path, err := reqheader.RequestTarget(req, "http3", isExtendedConnect)
 	if err != nil {
 		return nil, err
 	}
-	if !httpguts.ValidHostHeader(host) {
-		return nil, errors.New("http3: invalid Host header")
-	}
 
-	// http.NewRequest sets this field to HTTP/1.1
-	isExtendedConnect := isExtendedConnectRequest(req)
-
-	var path string
-	if req.Method != http.MethodConnect || isExtendedConnect {
-		path = req.URL.RequestURI()
-		if !validPseudoPath(path) {
-			orig := path
-			path = strings.TrimPrefix(path, req.URL.Scheme+"://"+host)
-			if !validPseudoPath(path) {
-				if req.URL.Opaque != "" {
-					return nil, fmt.Errorf("invalid request :path %q from URL.Opaque = %q", orig, req.URL.Opaque)
-				} else {
-					return nil, fmt.Errorf("invalid request :path %q", orig)
-				}
-			}
-		}
-	}
-
-	// Check for any invalid headers and return an error before we
-	// potentially pollute our hpack state. (We want to be able to
-	// continue to reuse the hpack encoder for future requests)
+	// Validate before modifying QPACK state.
 	for k, vv := range req.Header {
 		if !httpguts.ValidHeaderFieldName(k) {
 			return nil, fmt.Errorf("invalid HTTP header name %q", k)
@@ -134,141 +104,14 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 		}
 	}
 
-	enumerateHeaders := func(f func(name, value string)) {
-		var writeHeader func(name string, value ...string)
-		var kvs []reqheader.KeyValues
-		sort := false
-		if req.Header != nil && len(req.Header[reqheader.PseudoHeaderOderKey]) > 0 {
-			writeHeader = func(name string, value ...string) {
-				kvs = append(kvs, reqheader.KeyValues{
-					Key:    name,
-					Values: value,
-				})
-			}
-			sort = true
-		} else {
-			writeHeader = func(name string, value ...string) {
-				for _, v := range value {
-					f(name, v)
-				}
-			}
-		}
-		// 8.1.2.3 Request Pseudo-Header Fields
-		// The :path pseudo-header field includes the path and query parts of the
-		// target URI (the path-absolute production and optionally a '?' character
-		// followed by the query production (see Sections 3.3 and 3.4 of
-		// [RFC3986]).
-		writeHeader(":authority", host)
-		writeHeader(":method", req.Method)
-		if req.Method != http.MethodConnect || isExtendedConnect {
-			writeHeader(":path", path)
-			writeHeader(":scheme", req.URL.Scheme)
-		}
-		if isExtendedConnect {
-			writeHeader(":protocol", req.Proto)
-		}
-
-		if sort {
-			reqheader.SortKeyValues(kvs, req.Header[reqheader.PseudoHeaderOderKey])
-			for _, kv := range kvs {
-				for _, v := range kv.Values {
-					f(kv.Key, v)
-				}
-			}
-		}
-
-		if req.Header != nil && len(req.Header[reqheader.HeaderOderKey]) > 0 {
-			sort = true
-			kvs = nil
-			writeHeader = func(name string, value ...string) {
-				kvs = append(kvs, reqheader.KeyValues{
-					Key:    name,
-					Values: value,
-				})
-			}
-		} else {
-			sort = false
-			writeHeader = func(name string, value ...string) {
-				for _, v := range value {
-					f(name, v)
-				}
-			}
-		}
-
-		if trailers != "" {
-			writeHeader("trailer", trailers)
-		}
-
-		var didUA bool
-		for k, vv := range req.Header {
-			if reqheader.IsExcluded(k) {
-				continue
-			} else if strings.EqualFold(k, "user-agent") {
-				// Match Go's http1 behavior: at most one
-				// User-Agent. If set to nil or empty string,
-				// then omit it. Otherwise if not mentioned,
-				// include the default (below).
-				didUA = true
-				if len(vv) < 1 {
-					continue
-				}
-				vv = vv[:1]
-				if vv[0] == "" {
-					continue
-				}
-
-			}
-
-			for _, v := range vv {
-				writeHeader(k, v)
-			}
-		}
-		if shouldSendReqContentLength(req.Method, contentLength) {
-			writeHeader("content-length", strconv.FormatInt(contentLength, 10))
-		}
-		if addGzipHeader {
-			writeHeader("accept-encoding", "gzip")
-		}
-		if !didUA {
-			writeHeader("user-agent", reqheader.DefaultUserAgent)
-		}
-
-		if sort {
-			reqheader.SortKeyValues(kvs, req.Header[reqheader.HeaderOderKey])
-			for _, kv := range kvs {
-				for _, v := range kv.Values {
-					f(kv.Key, v)
-				}
-			}
-		}
-	}
-
-	// Do a first pass over the headers counting bytes to ensure
-	// we don't exceed cc.peerMaxHeaderListSize. This is done as a
-	// separate pass before encoding the headers to prevent
-	// modifying the hpack state.
-	hlSize := uint64(0)
-	enumerateHeaders(func(name, value string) {
-		hf := hpack.HeaderField{Name: name, Value: value}
-		hlSize += uint64(hf.Size())
-	})
-
-	// TODO: check maximum header list size
-	// if hlSize > cc.peerMaxHeaderListSize {
-	// 	return errRequestHeaderListSize
-	// }
-
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceHeaders := traceHasWroteHeaderField(trace)
-
-	// Header list size is ok. Write the headers.
 	var headerFields []qlog.HeaderField
 	if doQlog {
 		headerFields = make([]qlog.HeaderField, 0, len(req.Header))
 	}
 
-	// Header list size is ok. Write the headers.
-	enumerateHeaders(func(name, value string) {
+	emit := func(name, value string) {
 		name = strings.ToLower(name)
 		for _, dump := range dumps {
 			dump.DumpRequestHeader([]byte(fmt.Sprintf("%s: %s\r\n", name, value)))
@@ -280,7 +123,42 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 		if doQlog {
 			headerFields = append(headerFields, qlog.HeaderField{Name: name, Value: value})
 		}
-	})
+	}
+
+	fields := reqheader.FieldWriter{Emit: emit, Order: req.Header[reqheader.PseudoHeaderOderKey]}
+	fields.Add(":authority", host)
+	fields.Add(":method", req.Method)
+	if req.Method != http.MethodConnect || isExtendedConnect {
+		fields.Add(":path", path)
+		fields.Add(":scheme", req.URL.Scheme)
+	}
+	if isExtendedConnect {
+		fields.Add(":protocol", req.Proto)
+	}
+	fields.Flush()
+
+	fields.Order = req.Header[reqheader.HeaderOderKey]
+	if trailers != "" {
+		fields.Add("trailer", trailers)
+	}
+	var didUA bool
+	for k, vv := range req.Header {
+		if reqheader.IsExcluded(k) {
+			continue
+		}
+		if strings.EqualFold(k, "user-agent") {
+			didUA = true
+			if len(vv) == 0 || vv[0] == "" {
+				continue
+			}
+			vv = vv[:1]
+		}
+		// Preserve a separate ordering entry for each HTTP/3 field value.
+		for _, v := range vv {
+			fields.Add(k, v)
+		}
+	}
+	fields.Finish(req.Method, contentLength, addGzipHeader, didUA)
 
 	for _, dump := range dumps {
 		dump.DumpRequestHeader([]byte("\r\n"))
@@ -307,23 +185,6 @@ func authorityAddr(authority string) (addr string) {
 	return net.JoinHostPort(host, port)
 }
 
-// validPseudoPath reports whether v is a valid :path pseudo-header
-// value. It must be either:
-//
-//	*) a non-empty string starting with '/'
-//	*) the string '*', for OPTIONS requests.
-//
-// For now this is only used a quick check for deciding when to clean
-// up Opaque URLs before sending requests from the Transport.
-// See golang.org/issue/16847
-//
-// We used to enforce that the path also didn't start with "//", but
-// Google's GFE accepts such paths and Chrome sends them, so ignore
-// that part of the spec. See golang.org/issue/19103.
-func validPseudoPath(v string) bool {
-	return (len(v) > 0 && v[0] == '/') || v == "*"
-}
-
 // actualContentLength returns a sanitized version of
 // req.ContentLength, where 0 actually means zero (not unknown) and -1
 // means unknown.
@@ -335,26 +196,4 @@ func actualContentLength(req *http.Request) int64 {
 		return req.ContentLength
 	}
 	return -1
-}
-
-// shouldSendReqContentLength reports whether the http2.Transport should send
-// a "content-length" request header. This logic is basically a copy of the net/http
-// transferWriter.shouldSendContentLength.
-// The contentLength is the corrected contentLength (so 0 means actually 0, not unknown).
-// -1 means unknown.
-func shouldSendReqContentLength(method string, contentLength int64) bool {
-	if contentLength > 0 {
-		return true
-	}
-	if contentLength < 0 {
-		return false
-	}
-	// For zero bodies, whether we send a content-length depends on the method.
-	// It also kinda doesn't matter for http2 either way, with END_STREAM.
-	switch method {
-	case "POST", "PUT", "PATCH":
-		return true
-	default:
-		return false
-	}
 }

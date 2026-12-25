@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3/qlog"
@@ -195,10 +194,6 @@ type settingsFrame struct {
 	Other           map[uint64]uint64 // all settings that we don't explicitly recognize
 }
 
-func pointer[T any](v T) *T {
-	return &v
-}
-
 func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID, qlogger qlogwriter.Recorder) (*settingsFrame, error) {
 	if l > 8*(1<<10) {
 		return nil, fmt.Errorf("unexpected size for SETTINGS frame: %d", l)
@@ -212,7 +207,6 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 	}
 	frame := &settingsFrame{MaxFieldSectionSize: -1}
 	b := bytes.NewReader(buf)
-	settingsFrame := qlog.SettingsFrame{MaxFieldSectionSize: -1}
 	var readMaxFieldSectionSize, readDatagram, readExtendedConnect bool
 	for b.Len() > 0 {
 		id, err := quicvarint.Read(b)
@@ -231,7 +225,6 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 			}
 			readMaxFieldSectionSize = true
 			frame.MaxFieldSectionSize = int64(val)
-			settingsFrame.MaxFieldSectionSize = int64(val)
 		case settingExtendedConnect:
 			if readExtendedConnect {
 				return nil, fmt.Errorf("duplicate setting: %d", id)
@@ -241,9 +234,6 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 				return nil, fmt.Errorf("invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", val)
 			}
 			frame.ExtendedConnect = val == 1
-			if qlogger != nil {
-				settingsFrame.ExtendedConnect = pointer(frame.ExtendedConnect)
-			}
 		case settingDatagram:
 			if readDatagram {
 				return nil, fmt.Errorf("duplicate setting: %d", id)
@@ -253,9 +243,6 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 				return nil, fmt.Errorf("invalid value for SETTINGS_H3_DATAGRAM: %d", val)
 			}
 			frame.Datagram = val == 1
-			if qlogger != nil {
-				settingsFrame.Datagram = pointer(frame.Datagram)
-			}
 		default:
 			if _, ok := frame.Other[id]; ok {
 				return nil, fmt.Errorf("duplicate setting: %d", id)
@@ -267,22 +254,19 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 		}
 	}
 	if qlogger != nil {
-		settingsFrame.Other = maps.Clone(frame.Other)
-
 		qlogger.RecordEvent(qlog.FrameParsed{
 			StreamID: streamID,
 			Raw: qlog.RawInfo{
 				Length:        r.NumRead,
 				PayloadLength: int(l),
 			},
-			Frame: qlog.Frame{Frame: settingsFrame},
+			Frame: qlog.Frame{Frame: frame.qlog(readDatagram, readExtendedConnect)},
 		})
 	}
 	return frame, nil
 }
 
-func (f *settingsFrame) Append(b []byte) []byte {
-	b = quicvarint.Append(b, 0x4)
+func (f *settingsFrame) payloadLen() int {
 	var l int
 	if f.MaxFieldSectionSize >= 0 {
 		l += quicvarint.Len(settingMaxFieldSectionSize) + quicvarint.Len(uint64(f.MaxFieldSectionSize))
@@ -296,7 +280,12 @@ func (f *settingsFrame) Append(b []byte) []byte {
 	if f.ExtendedConnect {
 		l += quicvarint.Len(settingExtendedConnect) + quicvarint.Len(1)
 	}
-	b = quicvarint.Append(b, uint64(l))
+	return l
+}
+
+func (f *settingsFrame) Append(b []byte) []byte {
+	b = quicvarint.Append(b, 0x4)
+	b = quicvarint.Append(b, uint64(f.payloadLen()))
 	if f.MaxFieldSectionSize >= 0 {
 		b = quicvarint.Append(b, settingMaxFieldSectionSize)
 		b = quicvarint.Append(b, uint64(f.MaxFieldSectionSize))

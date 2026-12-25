@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/textproto"
 	"reflect"
@@ -22,7 +23,6 @@ import (
 	"github.com/jwwsjlm/req/v3/internal"
 	"github.com/jwwsjlm/req/v3/internal/ascii"
 	"github.com/jwwsjlm/req/v3/internal/dump"
-	"github.com/jwwsjlm/req/v3/internal/godebug"
 
 	"golang.org/x/net/http/httpguts"
 )
@@ -52,7 +52,7 @@ func (br *byteReader) Read(p []byte) (n int, err error) {
 	return 1, io.EOF
 }
 
-// transferWriter inspects the fields of a user-supplied Request or Response,
+// transferWriter inspects the fields of a user-supplied Request,
 // sanitizes them without changing the user object and provides methods for
 // writing the respective header, body and trailer in wire format.
 type transferWriter struct {
@@ -73,8 +73,6 @@ type transferWriter struct {
 func newTransferWriter(r *http.Request) (t *transferWriter, err error) {
 	t = &transferWriter{}
 
-	// Extract relevant fields
-	atLeastHTTP11 := false
 	if r.ContentLength != 0 && r.Body == nil {
 		return nil, fmt.Errorf("http: Request.ContentLength=%d with nil Body", r.ContentLength)
 	}
@@ -100,10 +98,8 @@ func newTransferWriter(r *http.Request) (t *transferWriter, err error) {
 		t.FlushHeaders = true
 	}
 
-	atLeastHTTP11 = true // Transport requests are always 1.1 or 2.0
-
-	// Sanitize Body,ContentLength,TransferEncoding
-	if !atLeastHTTP11 || t.Body == nil {
+	// Sanitize Body, ContentLength and TransferEncoding.
+	if t.Body == nil {
 		t.TransferEncoding = nil
 	}
 	if chunked(t.TransferEncoding) {
@@ -216,10 +212,6 @@ func (t *transferWriter) probeRequestBody() {
 		// become readable until it's seen the response headers.
 		t.FlushHeaders = true
 	}
-}
-
-func noResponseBodyExpected(requestMethod string) bool {
-	return requestMethod == "HEAD"
 }
 
 func (t *transferWriter) shouldSendContentLength() bool {
@@ -413,25 +405,6 @@ func (t *transferWriter) unwrapBody() io.Reader {
 	return t.Body
 }
 
-type transferReader struct {
-	// Input
-	Header        http.Header
-	StatusCode    int
-	RequestMethod string
-	ProtoMajor    int
-	ProtoMinor    int
-	// Output
-	Body          io.ReadCloser
-	ContentLength int64
-	Chunked       bool
-	Close         bool
-	Trailer       http.Header
-}
-
-func (t *transferReader) protoAtLeast(m, n int) bool {
-	return t.ProtoMajor > m || (t.ProtoMajor == m && t.ProtoMinor >= n)
-}
-
 // bodyAllowedForStatus reports whether a given response status code
 // permits a body. See RFC 7230, section 3.3.
 func bodyAllowedForStatus(status int) bool {
@@ -446,104 +419,55 @@ func bodyAllowedForStatus(status int) bool {
 	return true
 }
 
-// msg is *http.Request or *http.Response.
-func readTransfer(msg any, r *bufio.Reader) (err error) {
-	t := &transferReader{RequestMethod: "GET"}
-
-	// Unify input
-	isResponse := false
-	switch rr := msg.(type) {
-	case *http.Response:
-		t.Header = rr.Header
-		t.StatusCode = rr.StatusCode
-		t.ProtoMajor = rr.ProtoMajor
-		t.ProtoMinor = rr.ProtoMinor
-		t.Close = shouldClose(t.ProtoMajor, t.ProtoMinor, t.Header, true)
-		isResponse = true
-		if rr.Request != nil {
-			t.RequestMethod = rr.Request.Method
-		}
-	default:
-		panic("unexpected type")
-	}
-
-	// Default to HTTP/1.1
-	if t.ProtoMajor == 0 && t.ProtoMinor == 0 {
-		t.ProtoMajor, t.ProtoMinor = 1, 1
-	}
-
-	// Transfer-Encoding: chunked, and overriding Content-Length.
-	if err := t.parseTransferEncoding(); err != nil {
-		return err
-	}
-
-	realLength, err := fixLength(isResponse, t.StatusCode, t.RequestMethod, t.Header, t.Chunked)
+// readTransfer prepares the body and trailers for an HTTP/1 response.
+func readTransfer(resp *http.Response, r *bufio.Reader) error {
+	closeConn := shouldClose(resp.ProtoMajor, resp.ProtoMinor, resp.Header)
+	chunked, err := parseTransferEncoding(resp)
 	if err != nil {
 		return err
 	}
-	if isResponse && t.RequestMethod == "HEAD" {
-		if n, err := parseContentLength(t.Header["Content-Length"]); err != nil {
-			return err
-		} else {
-			t.ContentLength = n
-		}
-	} else {
-		t.ContentLength = realLength
-	}
-
-	// Trailer
-	t.Trailer, err = fixTrailer(t.Header, t.Chunked)
+	length, err := fixLength(resp.Header)
 	if err != nil {
 		return err
 	}
 
-	// If there is no Content-Length or chunked Transfer-Encoding on a *Response
-	// and the status is not 1xx, 204 or 304, then the body is unbounded.
-	// See RFC 7230, section 3.3.
-	switch msg.(type) {
-	case *http.Response:
-		if realLength == -1 && !t.Chunked && bodyAllowedForStatus(t.StatusCode) {
-			// Unbounded body.
-			t.Close = true
+	// HEAD reports the declared length even though no body follows.
+	head := resp.Request != nil && resp.Request.Method == "HEAD"
+	hasBody := !head && bodyAllowedForStatus(resp.StatusCode)
+	if !head {
+		switch {
+		case !hasBody:
+			length = 0
+		case chunked || length < 0:
+			// Transfer-Encoding overrides a validated Content-Length (RFC 9112 §6.3).
+			resp.Header.Del("Content-Length")
+			length = -1
+			if !chunked {
+				closeConn = true // The connection delimits the response.
+			}
 		}
 	}
 
-	// Prepare body reader. ContentLength < 0 means chunked encoding
-	// or close connection when finished, since multipart is not supported yet
+	trailer, err := fixTrailer(resp.Header, chunked)
+	if err != nil {
+		return err
+	}
+	resp.Close = closeConn
+	resp.ContentLength = length
+	resp.Trailer = trailer
+	if chunked {
+		resp.TransferEncoding = []string{"chunked"}
+	}
 	switch {
-	case t.Chunked:
-		if isResponse && (noResponseBodyExpected(t.RequestMethod) || !bodyAllowedForStatus(t.StatusCode)) {
-			t.Body = NoBody
-		} else {
-			t.Body = &body{src: internal.NewChunkedReader(r), hdr: msg, r: r, closing: t.Close}
-		}
-	case realLength == 0:
-		t.Body = NoBody
-	case realLength > 0:
-		t.Body = &body{src: io.LimitReader(r, realLength), closing: t.Close}
+	case !hasBody || length == 0:
+		resp.Body = NoBody
+	case chunked:
+		resp.Body = &body{src: internal.NewChunkedReader(r), hdr: resp, r: r, closing: closeConn}
+	case length > 0:
+		resp.Body = &body{src: io.LimitReader(r, length), closing: closeConn}
 	default:
-		// realLength < 0, i.e. "Content-Length" not mentioned in header
-		if t.Close {
-			// Close semantics (i.e. HTTP/1.0)
-			t.Body = &body{src: r, closing: t.Close}
-		} else {
-			// Persistent connection (i.e. HTTP/1.1)
-			t.Body = NoBody
-		}
+		resp.Body = &body{src: r, closing: true}
 	}
-
-	// Unify output
-	switch rr := msg.(type) {
-	case *http.Response:
-		rr.Body = t.Body
-		rr.ContentLength = t.ContentLength
-		if t.Chunked {
-			rr.TransferEncoding = []string{"chunked"}
-		}
-		rr.Close = t.Close
-		rr.Trailer = t.Trailer
-	}
-
 	return nil
 }
 
@@ -562,17 +486,16 @@ func (uste *unsupportedTEError) Error() string {
 	return uste.err
 }
 
-// parseTransferEncoding sets t.Chunked based on the Transfer-Encoding header.
-func (t *transferReader) parseTransferEncoding() error {
-	raw, present := t.Header["Transfer-Encoding"]
+func parseTransferEncoding(resp *http.Response) (bool, error) {
+	raw, present := resp.Header["Transfer-Encoding"]
 	if !present {
-		return nil
+		return false, nil
 	}
-	delete(t.Header, "Transfer-Encoding")
+	delete(resp.Header, "Transfer-Encoding")
 
-	// Issue 12785; ignore Transfer-Encoding on HTTP/1.0 requests.
-	if !t.protoAtLeast(1, 1) {
-		return nil
+	// Ignore Transfer-Encoding before HTTP/1.1. An unset version defaults to 1.1.
+	if !resp.ProtoAtLeast(1, 1) && (resp.ProtoMajor != 0 || resp.ProtoMinor != 0) {
+		return false, nil
 	}
 
 	// Like nginx, we only support a single Transfer-Encoding header field, and
@@ -580,21 +503,16 @@ func (t *transferReader) parseTransferEncoding() error {
 	// surfaces in HTTP/1.1 due to the risk of request smuggling, so we keep it
 	// strict and simple.
 	if len(raw) != 1 {
-		return &unsupportedTEError{fmt.Sprintf("too many transfer encodings: %q", raw)}
+		return false, &unsupportedTEError{fmt.Sprintf("too many transfer encodings: %q", raw)}
 	}
 	if !ascii.EqualFold(raw[0], "chunked") {
-		return &unsupportedTEError{fmt.Sprintf("unsupported transfer encoding: %q", raw[0])}
+		return false, &unsupportedTEError{fmt.Sprintf("unsupported transfer encoding: %q", raw[0])}
 	}
-
-	t.Chunked = true
-	return nil
+	return true, nil
 }
 
-// Determine the expected body length, using RFC 7230 Section 3.3. This
-// function is not a method, because ultimately it should be shared by
-// ReadResponse and ReadRequest.
-func fixLength(isResponse bool, status int, requestMethod string, header http.Header, chunked bool) (n int64, err error) {
-	isRequest := !isResponse
+// Validate Content-Length before applying method, status or transfer coding rules.
+func fixLength(header http.Header) (int64, error) {
 	contentLens := header["Content-Length"]
 
 	// Hardening against HTTP request smuggling
@@ -610,77 +528,14 @@ func fixLength(isResponse bool, status int, requestMethod string, header http.He
 			}
 		}
 
-		// deduplicate Content-Length
-		header.Del("Content-Length")
-		header.Add("Content-Length", first)
-
+		header.Set("Content-Length", first)
 		contentLens = header["Content-Length"]
 	}
-
-	// Reject requests with invalid Content-Length headers.
-	if len(contentLens) > 0 {
-		n, err = parseContentLength(contentLens)
-		if err != nil {
-			return -1, err
-		}
-	}
-
-	// Logic based on response type or status
-	if isResponse && noResponseBodyExpected(requestMethod) {
-		return 0, nil
-	}
-	if status/100 == 1 {
-		return 0, nil
-	}
-	switch status {
-	case 204, 304:
-		return 0, nil
-	}
-
-	// According to RFC 9112, "If a message is received with both a
-	// Transfer-Encoding and a Content-Length header field, the Transfer-Encoding
-	// overrides the Content-Length. Such a message might indicate an attempt to
-	// perform request smuggling (Section 11.2) or response splitting (Section 11.1)
-	// and ought to be handled as an error. An intermediary that chooses to forward
-	// the message MUST first remove the received Content-Length field and process
-	// the Transfer-Encoding (as described below) prior to forwarding the message downstream."
-	//
-	// Chunked-encoding requests with either valid Content-Length
-	// headers or no Content-Length headers are accepted after removing
-	// the Content-Length field from header.
-	//
-	// Logic based on Transfer-Encoding
-	if chunked {
-		header.Del("Content-Length")
-		return -1, nil
-	}
-
-	// Logic based on Content-Length
-	if len(contentLens) > 0 {
-		return n, nil
-	}
-
-	header.Del("Content-Length")
-
-	if isRequest {
-		// RFC 7230 neither explicitly permits nor forbids an
-		// entity-body on a GET request so we permit one if
-		// declared, but we default to 0 here (not -1 below)
-		// if there's no mention of a body.
-		// Likewise, all other request methods are assumed to have
-		// no body if neither Transfer-Encoding chunked nor a
-		// Content-Length are set.
-		return 0, nil
-	}
-
-	// Body-EOF logic based on other methods (like closing, or chunked coding)
-	return -1, nil
+	return parseContentLength(contentLens)
 }
 
-// Determine whether to hang up after sending a request and body, or
-// receiving a response and body
-// 'header' is the request headers.
-func shouldClose(major, minor int, header http.Header, removeCloseHeader bool) bool {
+// shouldClose determines whether the connection can be reused after this response.
+func shouldClose(major, minor int, header http.Header) bool {
 	if major < 1 {
 		return true
 	}
@@ -691,7 +546,7 @@ func shouldClose(major, minor int, header http.Header, removeCloseHeader bool) b
 		return hasClose || !httpguts.HeaderValuesContainsToken(conv, "keep-alive")
 	}
 
-	if hasClose && removeCloseHeader {
+	if hasClose {
 		header.Del("Connection")
 	}
 
@@ -717,22 +572,17 @@ func fixTrailer(header http.Header, chunked bool) (http.Header, error) {
 	header.Del("Trailer")
 
 	trailer := make(http.Header)
-	var err error
 	for _, v := range vv {
-		foreachHeaderElement(v, func(key string) {
-			key = http.CanonicalHeaderKey(key)
+		for key := range strings.SplitSeq(v, ",") {
+			key = http.CanonicalHeaderKey(textproto.TrimString(key))
 			switch key {
+			case "":
+				continue
 			case "Transfer-Encoding", "Trailer", "Content-Length":
-				if err == nil {
-					err = badStringError("bad trailer key", key)
-					return
-				}
+				return nil, badStringError("bad trailer key", key)
 			}
 			trailer[key] = nil
-		})
-	}
-	if err != nil {
-		return nil, err
+		}
 	}
 	if len(trailer) == 0 {
 		return nil, nil
@@ -744,17 +594,14 @@ func fixTrailer(header http.Header, chunked bool) (http.Header, error) {
 // Close ensures that the body has been fully read
 // and then reads the trailer if necessary.
 type body struct {
-	src          io.Reader
-	hdr          any           // non-nil (Response or Request) value means read trailer
-	r            *bufio.Reader // underlying wire-format reader for the trailer
-	closing      bool          // is the connection to be closed after reading body?
-	doEarlyClose bool          // whether Close should stop early
+	src     io.Reader
+	hdr     *http.Response // non-nil until the chunked trailer has been read
+	r       *bufio.Reader
+	closing bool
 
-	mu         sync.Mutex // guards following, and calls to Read and Close
-	sawEOF     bool
-	closed     bool
-	earlyClose bool   // Close called and we didn't read to the end of src
-	onHitEOF   func() // if non-nil, func to call when EOF is Read
+	mu     sync.Mutex // guards following, and calls to Read and Close
+	sawEOF bool
+	closed bool
 }
 
 func (b *body) Read(p []byte) (n int, err error) {
@@ -806,10 +653,6 @@ func (b *body) readLocked(p []byte) (n int, err error) {
 			err = io.EOF
 			b.sawEOF = true
 		}
-	}
-
-	if b.sawEOF && b.onHitEOF != nil {
-		b.onHitEOF()
 	}
 
 	return n, err
@@ -870,23 +713,12 @@ func (b *body) readTrailer() error {
 		}
 		return err
 	}
-	switch rr := b.hdr.(type) {
-	case *http.Request:
-		mergeSetHeader(&rr.Trailer, http.Header(hdr))
-	case *http.Response:
-		mergeSetHeader(&rr.Trailer, http.Header(hdr))
+	if b.hdr.Trailer == nil {
+		b.hdr.Trailer = http.Header(hdr)
+	} else {
+		maps.Copy(b.hdr.Trailer, hdr)
 	}
 	return nil
-}
-
-func mergeSetHeader(dst *http.Header, src http.Header) {
-	if *dst == nil {
-		*dst = src
-		return
-	}
-	for k, vv := range src {
-		(*dst)[k] = vv
-	}
 }
 
 func (b *body) Close() error {
@@ -896,34 +728,8 @@ func (b *body) Close() error {
 		return nil
 	}
 	var err error
-	switch {
-	case b.sawEOF:
-		// Already saw EOF, so no need going to look for it.
-	case b.hdr == nil && b.closing:
-		// no trailer and closing the connection next.
-		// no point in reading to EOF.
-	case b.doEarlyClose:
-		// Read up to maxPostHandlerReadBytes bytes of the body, looking
-		// for EOF (and trailers), so we can reuse this connection.
-		if lr, ok := b.src.(*io.LimitedReader); ok && lr.N > maxPostHandlerReadBytes {
-			// There was a declared Content-Length, and we have more bytes remaining
-			// than our maxPostHandlerReadBytes tolerance. So, give up.
-			b.earlyClose = true
-		} else {
-			var n int64
-			// Consume the body, or, which will also lead to us reading
-			// the trailer headers after the body, if present.
-			n, err = io.CopyN(io.Discard, bodyLocked{b}, maxPostHandlerReadBytes)
-			if err == io.EOF {
-				err = nil
-			}
-			if n == maxPostHandlerReadBytes {
-				b.earlyClose = true
-			}
-		}
-	default:
-		// Fully consume the body, which will also lead to us reading
-		// the trailer headers after the body, if present.
+	// Drain reusable connections and read any outstanding chunked trailer.
+	if !b.sawEOF && (b.hdr != nil || !b.closing) {
 		_, err = io.Copy(io.Discard, bodyLocked{b})
 	}
 	b.closed = true
@@ -943,8 +749,6 @@ func (bl bodyLocked) Read(p []byte) (n int, err error) {
 	return bl.b.readLocked(p)
 }
 
-var httplaxContentLength = godebug.New("httplaxcontentlength")
-
 // parseContentLength checks that the header is valid and then trims
 // whitespace. It returns -1 if no value is set otherwise the value
 // if it's >= 0.
@@ -957,10 +761,6 @@ func parseContentLength(clHeaders []string) (int64, error) {
 	// The Content-Length must be a valid numeric value.
 	// See: https://datatracker.ietf.org/doc/html/rfc2616/#section-14.13
 	if cl == "" {
-		if httplaxContentLength.Value() == "1" {
-			httplaxContentLength.IncNonDefault()
-			return -1, nil
-		}
 		return 0, badStringError("invalid empty Content-Length", cl)
 	}
 	n, err := strconv.ParseUint(cl, 10, 63)

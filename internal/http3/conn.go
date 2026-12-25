@@ -73,10 +73,6 @@ func newConnection(
 	idleTimeout time.Duration,
 	options *transport.Options,
 ) *Conn {
-	var qlogger qlogwriter.Recorder
-	if qlogTrace := quicConn.QlogTrace(); qlogTrace != nil && qlogTrace.SupportsSchemas(qlog.EventSchema) {
-		qlogger = qlogTrace.AddProducer()
-	}
 	c := &Conn{
 		ctx:              ctx,
 		conn:             quicConn,
@@ -90,7 +86,7 @@ func newConnection(
 		streams:          make(map[quic.StreamID]*stateTrackingStream),
 		maxStreamID:      InvalidStreamID,
 		lastStreamID:     InvalidStreamID,
-		qlogger:          qlogger,
+		qlogger:          newQlogRecorder(ctx, quicConn.QlogTrace()),
 	}
 	if idleTimeout > 0 {
 		c.idleTimer = time.AfterFunc(idleTimeout, c.onIdleTimer)
