@@ -179,6 +179,7 @@ type Options struct {
 
 func (o Options) Clone() Options {
 	oo := o
+	oo.ProxyConnectHeader = o.ProxyConnectHeader.Clone()
 	if o.TLSClientConfig != nil {
 		oo.TLSClientConfig = o.TLSClientConfig.Clone()
 	}

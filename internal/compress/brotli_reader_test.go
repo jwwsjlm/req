@@ -64,10 +64,7 @@ func TestBrotliReader(t *testing.T) {
 	for _, readFirst := range []bool{false, true} {
 		body := &brotliTestBody{Reader: bytes.NewReader(encoded), err: sourceErr}
 		r := NewBrotliReader(io.NopCloser(iotest.ErrReader(errors.New("old body read"))))
-		r.SetUnderlyingBody(body)
-		if r.GetUnderlyingBody() != body {
-			t.Fatal("underlying body was not replaced")
-		}
+		r.Body = body
 		if readFirst {
 			if _, err := r.Read(make([]byte, 1)); err != nil {
 				t.Fatal(err)

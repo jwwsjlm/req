@@ -94,21 +94,14 @@ func findMostPopularRepo(ctx context.Context, username string) (repo *github.Rep
 		if err != nil {
 			return
 		}
-		if len(repos) == 0 {
-			break
-		}
-		if repo == nil {
-			repo = repos[0]
-		}
-		for _, rp := range repos[1:] {
-			if rp.Star >= repo.Star {
+		for _, rp := range repos {
+			if repo == nil || rp.Star >= repo.Star {
 				repo = rp
 			}
 		}
-		if len(repos) == 100 {
-			continue
+		if len(repos) < 100 {
+			break
 		}
-		break
 	}
 
 	if repo == nil {

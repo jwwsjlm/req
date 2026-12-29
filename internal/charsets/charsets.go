@@ -2,10 +2,11 @@ package charsets
 
 import (
 	"bytes"
+	"strings"
+
 	"golang.org/x/net/html"
 	htmlcharset "golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding"
-	"strings"
 )
 
 var boms = []struct {
@@ -17,34 +18,29 @@ var boms = []struct {
 	{[]byte{0xef, 0xbb, 0xbf}, "utf-8"},
 }
 
-// FindEncoding sniff and find the encoding of the content.
+// FindEncoding checks BOMs first, then HTML meta declarations.
 func FindEncoding(content []byte) (enc encoding.Encoding, name string) {
-	if len(content) == 0 {
-		return
-	}
 	for _, b := range boms {
 		if bytes.HasPrefix(content, b.bom) {
-			enc, name = htmlcharset.Lookup(b.enc)
-			if enc != nil {
-				if strings.ToLower(name) == "utf-8" {
-					enc = nil
-				}
-				return
+			if b.enc == "utf-8" {
+				return nil, b.enc
 			}
+			return htmlcharset.Lookup(b.enc)
 		}
 	}
+	// Even an entity-encoded charset needs a literal '=' after the start of its tag.
+	if i := bytes.IndexByte(content, '<'); i < 0 || bytes.IndexByte(content[i:], '=') < 0 ||
+		!bytes.Contains(content[i:], []byte("<m")) && !bytes.Contains(content[i:], []byte("<M")) {
+		return nil, ""
+	}
 	enc, name = prescan(content)
-	if strings.ToLower(name) == "utf-8" {
+	if name == "utf-8" {
 		enc = nil
 	}
 	return
 }
 
 func prescan(content []byte) (e encoding.Encoding, name string) {
-	// An HTML meta tag requires a literal '<', even in otherwise plain text.
-	if bytes.IndexByte(content, '<') < 0 {
-		return nil, ""
-	}
 	z := html.NewTokenizer(bytes.NewReader(content))
 	for {
 		switch z.Next() {

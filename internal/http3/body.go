@@ -8,107 +8,54 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// A Hijacker allows hijacking of the stream creating part of a quic.Conn from a http.ResponseWriter.
-// It is used by WebTransport to create WebTransport streams after a session has been established.
-type Hijacker interface {
-	Connection() *Conn
-}
-
 var errTooMuchData = errors.New("peer sent too much data")
 
-// body tracks content length while reading an HTTP/3 stream.
-type body struct {
-	str *Stream
-
-	remainingContentLength int64
-	violatedContentLength  bool
-	hasContentLength       bool
+type responseBody struct {
+	str       *Stream
+	remaining int64 // negative for unknown length
+	done      chan<- struct{}
+	once      sync.Once
 }
 
-func newBody(str *Stream, contentLength int64) *body {
-	b := &body{str: str}
-	if contentLength >= 0 {
-		b.hasContentLength = true
-		b.remainingContentLength = contentLength
-	}
-	return b
+func newResponseBody(str *Stream, length int64, done chan<- struct{}) *responseBody {
+	return &responseBody{str: str, remaining: length, done: done}
 }
 
-func (r *body) StreamID() quic.StreamID { return r.str.StreamID() }
-
-func (r *body) checkContentLengthViolation() error {
-	if !r.hasContentLength {
-		return nil
-	}
-	if r.remainingContentLength < 0 || r.remainingContentLength == 0 && r.str.hasMoreData() {
-		if !r.violatedContentLength {
-			r.str.CancelRead(quic.StreamErrorCode(ErrCodeMessageError))
-			r.str.CancelWrite(quic.StreamErrorCode(ErrCodeMessageError))
-			r.violatedContentLength = true
-		}
-		return errTooMuchData
-	}
-	return nil
-}
-
-func (r *body) Read(b []byte) (int, error) {
-	if err := r.checkContentLengthViolation(); err != nil {
-		return 0, err
-	}
-	if r.hasContentLength {
-		b = b[:min(int64(len(b)), r.remainingContentLength)]
+func (r *responseBody) Read(b []byte) (int, error) {
+	if r.remaining >= 0 {
+		b = b[:min(int64(len(b)), r.remaining)]
 	}
 	n, err := r.str.Read(b)
-	r.remainingContentLength -= int64(n)
-	if err := r.checkContentLengthViolation(); err != nil {
-		return n, err
+	if r.remaining >= 0 {
+		r.remaining -= int64(n)
+		if r.remaining == 0 && r.str.hasMoreData() {
+			r.finish(errTooMuchData)
+			return n, errTooMuchData
+		}
+		if err == io.EOF && r.remaining != 0 {
+			err = io.ErrUnexpectedEOF
+		}
 	}
-	return n, maybeReplaceError(err)
-}
-
-func (r *body) Close() error {
-	r.str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
-	return nil
-}
-
-type hijackableBody struct {
-	body body
-
-	// only set for the http.Response
-	// The channel is closed when the user is done with this response:
-	// either when Read() errors, or when Close() is called.
-	reqDone     chan<- struct{}
-	reqDoneOnce sync.Once
-}
-
-var _ io.ReadCloser = &hijackableBody{}
-
-func newResponseBody(str *Stream, contentLength int64, done chan<- struct{}) *hijackableBody {
-	return &hijackableBody{
-		body:    *newBody(str, contentLength),
-		reqDone: done,
-	}
-}
-
-func (r *hijackableBody) Read(b []byte) (int, error) {
-	n, err := r.body.Read(b)
 	if err != nil {
-		r.requestDone()
+		r.finish(err)
 	}
 	return n, maybeReplaceError(err)
 }
 
-func (r *hijackableBody) requestDone() {
-	if r.reqDone != nil {
-		r.reqDoneOnce.Do(func() {
-			close(r.reqDone)
-		})
-	}
+func (r *responseBody) finish(err error) {
+	r.once.Do(func() {
+		if err == errTooMuchData {
+			r.str.CancelRead(quic.StreamErrorCode(ErrCodeMessageError))
+			r.str.CancelWrite(quic.StreamErrorCode(ErrCodeMessageError))
+		}
+		if r.done != nil {
+			close(r.done)
+		}
+	})
 }
 
-func (r *hijackableBody) Close() error {
-	r.requestDone()
-	// If the EOF was read, CancelRead() is a no-op.
-	r.body.str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+func (r *responseBody) Close() error {
+	r.finish(nil)
+	r.str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 	return nil
 }

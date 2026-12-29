@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http/httptrace"
-	"net/textproto"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -43,12 +42,6 @@ func traceGotConn(trace *httptrace.ClientTrace, conn *quic.Conn, reused bool) {
 func traceGotFirstResponseByte(trace *httptrace.ClientTrace) {
 	if trace != nil && trace.GotFirstResponseByte != nil {
 		trace.GotFirstResponseByte()
-	}
-}
-
-func traceGot1xxResponse(trace *httptrace.ClientTrace, code int, header textproto.MIMEHeader) {
-	if trace != nil && trace.Got1xxResponse != nil {
-		trace.Got1xxResponse(code, header)
 	}
 }
 

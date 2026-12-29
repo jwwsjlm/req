@@ -1,6 +1,7 @@
 package dump
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -120,33 +121,26 @@ func (ds Dumpers) DumpResponseHeader(p []byte) {
 // Dumper is the dump tool.
 type Dumper struct {
 	Options
-	ch        chan *dumpTask
-	stopCh    chan struct{}
-	startCh   chan struct{}
-	doneCh    chan struct{}
-	writeMu   sync.Mutex
-	startOnce sync.Once
-	stopOnce  sync.Once
+	writeMu          *sync.Mutex // clones can write to the same output
+	mu               sync.Mutex
+	changed          *sync.Cond
+	ch               chan dumpTask
+	running, stopped bool
 }
 
 type dumpTask struct {
-	Data   []byte
-	Output io.Writer
+	data   []byte
+	output io.Writer
 }
 
-// NewDumper create a new Dumper.
 func NewDumper(opt Options) *Dumper {
-	d := &Dumper{
-		Options: opt,
-		ch:      make(chan *dumpTask, 20),
-		stopCh:  make(chan struct{}),
-		startCh: make(chan struct{}),
-		doneCh:  make(chan struct{}),
-	}
+	d := &Dumper{Options: opt, writeMu: new(sync.Mutex)}
+	d.changed = sync.NewCond(&d.mu)
 	return d
 }
 
 func (d *Dumper) SetOptions(opt Options) {
+	d.Flush()
 	d.Options = opt
 }
 
@@ -154,31 +148,35 @@ func (d *Dumper) Clone() *Dumper {
 	if d == nil {
 		return nil
 	}
-	return &Dumper{
-		Options: d.Options.Clone(),
-		ch:      make(chan *dumpTask, 20),
-		stopCh:  make(chan struct{}),
-		startCh: make(chan struct{}),
-		doneCh:  make(chan struct{}),
-	}
+	clone := NewDumper(d.Options.Clone())
+	clone.writeMu = d.writeMu
+	return clone
 }
 
 func (d *Dumper) DumpTo(p []byte, output io.Writer) {
 	if len(p) == 0 || output == nil {
 		return
 	}
-	if d.Async() {
-		b := make([]byte, len(p))
-		copy(b, p)
-		select {
-		case d.ch <- &dumpTask{Data: b, Output: output}:
-		case <-d.stopCh:
-		}
+	if !d.Async() {
+		d.write(p, output)
 		return
 	}
-	d.writeMu.Lock()
-	_, _ = output.Write(p)
-	d.writeMu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ch == nil {
+		d.ch = make(chan dumpTask, 20)
+	}
+	for !d.stopped && len(d.ch) == cap(d.ch) {
+		d.changed.Wait()
+	}
+	if d.stopped {
+		return
+	}
+	d.ch <- dumpTask{bytes.Clone(p), output}
+	if !d.running {
+		d.running = true
+		go d.run()
+	}
 }
 
 func (d *Dumper) DumpDefault(p []byte) {
@@ -202,64 +200,56 @@ func (d *Dumper) DumpResponseBody(p []byte) {
 }
 
 func (d *Dumper) Stop() {
-	d.stopOnce.Do(func() {
-		close(d.stopCh)
-	})
-	select {
-	case <-d.startCh:
-		<-d.doneCh
-	default:
+	d.mu.Lock()
+	d.stopped = true
+	d.changed.Broadcast()
+	d.mu.Unlock()
+	d.Flush()
+}
+
+func (d *Dumper) Flush() {
+	d.mu.Lock()
+	for d.running {
+		d.changed.Wait()
 	}
+	d.mu.Unlock()
 }
 
 func (d *Dumper) Start() {
-	d.start(false)
+	d.mu.Lock()
+	for !d.stopped || d.running {
+		d.changed.Wait()
+	}
+	d.mu.Unlock()
 }
 
+// StartAsync prepares the queue. A worker exists only while writes are pending.
 func (d *Dumper) StartAsync() {
-	d.start(true)
-}
-
-func (d *Dumper) start(async bool) {
-	d.startOnce.Do(func() {
-		close(d.startCh)
-		run := func() {
-			defer close(d.doneCh)
-			d.run()
-		}
-		if async {
-			go run()
-			return
-		}
-		run()
-	})
+	d.mu.Lock()
+	if d.Async() && d.ch == nil {
+		d.ch = make(chan dumpTask, 20)
+	}
+	d.mu.Unlock()
 }
 
 func (d *Dumper) run() {
-	for {
-		select {
-		case t := <-d.ch:
-			d.write(t)
-		case <-d.stopCh:
-			for {
-				select {
-				case t := <-d.ch:
-					d.write(t)
-				default:
-					return
-				}
-			}
-		}
+	d.mu.Lock()
+	for len(d.ch) > 0 {
+		task := <-d.ch
+		d.changed.Broadcast()
+		d.mu.Unlock()
+		d.write(task.data, task.output)
+		d.mu.Lock()
 	}
+	d.running = false
+	d.changed.Broadcast()
+	d.mu.Unlock()
 }
 
-func (d *Dumper) write(t *dumpTask) {
-	if t == nil || t.Output == nil || len(t.Data) == 0 {
-		return
-	}
+func (d *Dumper) write(p []byte, output io.Writer) {
 	d.writeMu.Lock()
-	_, _ = t.Output.Write(t.Data)
-	d.writeMu.Unlock()
+	defer d.writeMu.Unlock()
+	_, _ = output.Write(p)
 }
 
 type dumperKeyType int

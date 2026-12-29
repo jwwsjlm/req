@@ -29,6 +29,7 @@ func BenchmarkLocalResponse(b *testing.B) {
 		{"JSON64KiB", "application/json", jsonBody(65536)},
 		{"ExplicitUTF8", "application/json; charset=utf-8", jsonBody(1024)},
 		{"HTML", "text/html", "<!doctype html><html><head><meta charset=utf-8></head><body>你好</body></html>"},
+		{"HTML64KiB", "text/html", strings.Repeat("<p>some text</p>", 4096)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			const uri = "/v1/items?id=42"

@@ -26,14 +26,10 @@ func (j *AltSvcJar) GetAltSvc(addr string) *AltSvc {
 	if addr == "" {
 		return nil
 	}
-	as, ok := j.entries[addr]
-	if !ok {
-		return nil
-	}
-	now := time.Now()
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if as.Expire.Before(now) { // expired
+	as := j.entries[addr]
+	if as != nil && as.Expire.Before(time.Now()) {
 		delete(j.entries, addr)
 		return nil
 	}

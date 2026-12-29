@@ -3,16 +3,60 @@ package http3
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/jwwsjlm/req/v3/internal/testcert"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/quicvarint"
 )
+
+func TestH3SettingBounds(t *testing.T) {
+	dialed := errors.New("dialed")
+	tr := &Transport{Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
+		return nil, dialed
+	}}
+	defer tr.Close()
+	check := func(valid bool) {
+		t.Helper()
+		err := tr.AddConn(t.Context(), "example.test:443")
+		if err == nil || errors.Is(err, dialed) != valid {
+			t.Errorf("valid=%t settings=%v limit=%d err=%v", valid, tr.AdditionalSettings, tr.MaxResponseHeaderBytes, err)
+		}
+	}
+	const max = quicvarint.Max
+	for _, n := range []uint64{0, 63, 64, 16383, 16384, 1 << 30, max, max + 1, ^uint64(0)} {
+		tr.AdditionalSettings = map[uint64]uint64{0x40: n}
+		check(n <= max)
+		tr.AdditionalSettings = map[uint64]uint64{n: 1}
+		check(n <= max)
+	}
+	tr.AdditionalSettings = map[uint64]uint64{settingMaxFieldSectionSize: 1}
+	check(false)
+	for _, id := range []uint64{settingExtendedConnect, settingDatagram} {
+		for _, enabled := range []bool{false, true} {
+			tr.EnableExtendedConnect, tr.EnableDatagrams = enabled, enabled
+			for _, value := range []uint64{0, 1, 2} {
+				tr.AdditionalSettings = map[uint64]uint64{id: value}
+				check(!enabled && value < 2)
+			}
+		}
+	}
+	if strconv.IntSize == 64 {
+		tr.AdditionalSettings = nil
+		for _, size := range []uint64{max, max + 1} {
+			tr.MaxResponseHeaderBytes = int(size)
+			check(size == max)
+		}
+	}
+}
 
 func TestTransportInit(t *testing.T) {
 	tr := &Transport{}
+	defer tr.Close()
 	// Trigger init by calling RoundTrip with invalid request
 	// This tests that init() doesn't panic
 	_, err := tr.RoundTrip(&http.Request{})
@@ -28,9 +72,28 @@ func TestTransportInitWithDatagrams(t *testing.T) {
 			EnableDatagrams: true,
 		},
 	}
+	defer tr.Close()
 	_, err := tr.RoundTrip(&http.Request{})
 	if err == nil {
 		t.Fatal("expected error for nil URL")
+	}
+}
+
+func TestClosedBeforeInit(t *testing.T) {
+	for _, preconnect := range []bool{false, true} {
+		tr := &Transport{}
+		tr.Close()
+		defer tr.Close()
+		var err error
+		if preconnect {
+			err = tr.AddConn(t.Context(), "example.test")
+		} else {
+			req, _ := http.NewRequest("GET", "https://example.test/", nil)
+			_, err = tr.RoundTripOnlyCachedConn(req)
+		}
+		if err != ErrTransportClosed || len(tr.clients) != 0 {
+			t.Errorf("preconnect=%t err=%v clients=%d", preconnect, err, len(tr.clients))
+		}
 	}
 }
 
@@ -130,18 +193,6 @@ func TestNewClientConnAndRawClientConn(t *testing.T) {
 	if clientConn == nil {
 		t.Fatal("NewClientConn returned nil")
 	}
-	if !clientConn.enableDatagrams {
-		t.Fatal("expected datagrams to be enabled")
-	}
-	if !clientConn.enableExtendedConnect {
-		t.Fatal("expected Extended CONNECT to be enabled")
-	}
-	if clientConn.additionalSettings[0xffd277] != 1 {
-		t.Fatal("expected additional settings to be copied")
-	}
-	if clientConn.maxResponseHeaderBytes != 262144 {
-		t.Fatalf("unexpected max response header bytes: %d", clientConn.maxResponseHeaderBytes)
-	}
 
 	// Test NewRawClientConn with a new connection
 	quicConn2, err := quic.DialAddr(ctx, serverAddr, clientTLSConfig, tr.QUICConfig)
@@ -157,12 +208,10 @@ func TestNewClientConnAndRawClientConn(t *testing.T) {
 	if rawConn.ClientConn == nil {
 		t.Fatal("RawClientConn.ClientConn is nil")
 	}
-	if !rawConn.ClientConn.enableDatagrams {
-		t.Fatal("expected raw conn datagrams to be enabled")
+	for _, cc := range []*ClientConn{clientConn, rawConn.ClientConn} {
+		s := cc.settings
+		if !s.Datagram || !s.ExtendedConnect || s.Other[0xffd277] != 1 || s.MaxFieldSectionSize != 262144 {
+			t.Errorf("unexpected client settings: %+v", s)
+		}
 	}
-	if !rawConn.ClientConn.enableExtendedConnect {
-		t.Fatal("expected raw conn Extended CONNECT to be enabled")
-	}
-
-	t.Log("Successfully created ClientConn and RawClientConn")
 }

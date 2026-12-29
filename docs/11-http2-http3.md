@@ -16,7 +16,9 @@ H2C 是无 TLS 的 HTTP/2：
 client.Transport.EnableH2C()
 ```
 
-只有明确知道目标支持 h2c 时使用；公网 HTTPS 不需要它。
+只对明确支持 h2c 的明文 HTTP 目标启用。即使主机和端口相同，明文和 TLS 的 HTTP/2 连接也分开复用。强制 HTTP/1 时不会走 h2c。
+
+普通 HTTPS 先选择直连或代理。直连和各条代理路由分别复用连接。使用内建 TLS 的 HTTPS 代理首跳以 HTTP/1.1 发送 CONNECT，隧道内再与目标协商协议。强制 HTTP/2 时目标不接受 h2 会返回错误。h2c 和强制 HTTP/3 有独立的直连路径，不适用上述 CONNECT 流程。
 
 ## HTTP/2 调优与指纹
 
@@ -57,7 +59,7 @@ client.Transport.EnableHTTP3FallbackOnError().SetHTTP3AltSvcFailureCooldown(30 *
 client.Transport.EnableHTTP3FallbackOnError().EnableForceHTTP3()
 ```
 
-建议先开启 fallback 再强制，除非业务明确要求 H3 失败直接返回错误。
+建议先开启 fallback 再强制，除非业务明确要求 H3 失败直接返回错误。`CloseIdleConnections` 也会清理闲置的 HTTP/3 连接。`DisableHTTP3` 解除强制 HTTP/3，已在使用的连接等待活动流完成后关闭。
 
 ## 回退和可重放 body
 
@@ -77,6 +79,8 @@ client.Transport.SetHTTP3AdditionalSetting(
 ```
 
 公开 setting 常量包括 QPACK table、blocked streams、max field section、CONNECT protocol、H3 Datagram 和 WebTransport。未知 setting 可通过数值 ID 添加，但需确认对端和协议约束。
+
+新建连接前会检查设置。ID 和取值必须能用 QUIC 变长整数编码，范围为 0 到 2⁶²−1。字段上限由 `SetHTTP3MaxResponseHeaderBytes` 管理，额外设置中不能重复指定 ID 6。ID 8 和 51 只接受 0 或 1，相应的专用开关启用后不能再通过额外设置写入同一 ID。设置方法只保存配置，错误会在建连时返回。
 
 Datagram 与 Extended CONNECT：
 

@@ -113,17 +113,8 @@ type TraceInfo struct {
 }
 
 type clientTrace struct {
-	mu                   sync.Mutex
-	getConn              time.Time
-	dnsStart             time.Time
-	dnsDone              time.Time
-	connectDone          time.Time
-	tlsHandshakeStart    time.Time
-	tlsHandshakeDone     time.Time
-	gotConn              time.Time
-	gotFirstResponseByte time.Time
-	endTime              time.Time
-	gotConnInfo          httptrace.GotConnInfo
+	mu sync.Mutex
+	clientTraceSnapshot
 }
 
 type clientTraceSnapshot struct {
@@ -147,20 +138,8 @@ func (t *clientTrace) update(fn func()) {
 
 func (t *clientTrace) snapshot() clientTraceSnapshot {
 	t.mu.Lock()
-	s := clientTraceSnapshot{
-		getConn:              t.getConn,
-		dnsStart:             t.dnsStart,
-		dnsDone:              t.dnsDone,
-		connectDone:          t.connectDone,
-		tlsHandshakeStart:    t.tlsHandshakeStart,
-		tlsHandshakeDone:     t.tlsHandshakeDone,
-		gotConn:              t.gotConn,
-		gotFirstResponseByte: t.gotFirstResponseByte,
-		endTime:              t.endTime,
-		gotConnInfo:          t.gotConnInfo,
-	}
-	t.mu.Unlock()
-	return s
+	defer t.mu.Unlock()
+	return t.clientTraceSnapshot
 }
 
 func (t *clientTrace) createContext(ctx context.Context) context.Context {

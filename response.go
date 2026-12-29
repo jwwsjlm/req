@@ -2,11 +2,12 @@ package req
 
 import (
 	"bytes"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/jwwsjlm/req/v3/internal/header"
@@ -101,11 +102,12 @@ type Response struct {
 	// ResponseMiddleware that doesn't need to be executed when err occurs.
 	Err error
 	// Request is the Response's related Request.
-	Request    *Request
-	body       []byte
-	receivedAt time.Time
-	error      any
-	result     any
+	Request     *Request
+	body        []byte
+	bodyRead    bool // A successful transformer may return nil.
+	errorResult bool
+	receivedAt  time.Time
+	result      any
 }
 
 // IsSuccessState method returns true if no error occurs and HTTP status `code >= 200 and <= 299`
@@ -135,10 +137,14 @@ func (r *Response) IsErrorState() bool {
 // GetContentType returns the Content-Type response header, or an empty string without a response.
 // GetContentType 返回响应的 Content-Type Header；没有底层响应时返回空字符串。
 func (r *Response) GetContentType() string {
-	if r.Response == nil {
-		return ""
+	return r.GetHeader(header.ContentType)
+}
+
+func (r *Response) client() *Client {
+	if r.Request == nil {
+		return nil
 	}
-	return r.Header.Get(header.ContentType)
+	return r.Request.client
 }
 
 // ResultState returns the result state.
@@ -152,13 +158,10 @@ func (r *Response) ResultState() ResultState {
 	if r.Response == nil {
 		return UnknownState
 	}
-	var resultStateCheckFunc func(resp *Response) ResultState
-	if r.Request.client.resultStateCheckFunc != nil {
-		resultStateCheckFunc = r.Request.client.resultStateCheckFunc
-	} else {
-		resultStateCheckFunc = defaultResultStateChecker
+	if c := r.client(); c != nil && c.resultStateCheckFunc != nil {
+		return c.resultStateCheckFunc(r)
 	}
-	return resultStateCheckFunc(r)
+	return defaultResultStateChecker(r)
 }
 
 // SuccessResult returns the automatically unmarshalled object if Request.SetSuccessResult
@@ -167,6 +170,9 @@ func (r *Response) ResultState() ResultState {
 // SuccessResult 返回由 Request.SetSuccessResult 自动反序列化的成功结果，
 // 未配置结果或状态不是 SuccessState 时返回 nil。
 func (r *Response) SuccessResult() any {
+	if r.errorResult {
+		return nil
+	}
 	return r.result
 }
 
@@ -175,25 +181,34 @@ func (r *Response) SuccessResult() any {
 // Otherwise, return nil.
 // ErrorResult 返回自动反序列化的错误结果，未配置错误结果或状态不是 ErrorState 时返回 nil。
 func (r *Response) ErrorResult() any {
-	return r.error
+	if r.errorResult {
+		return r.result
+	}
+	return nil
 }
 
 // TraceInfo returns the TraceInfo from Request.
 // TraceInfo 返回关联请求收集的链路跟踪信息。
 func (r *Response) TraceInfo() TraceInfo {
+	if r.Request == nil {
+		return TraceInfo{}
+	}
 	return r.Request.TraceInfo()
 }
 
 // TotalTime returns the elapsed time from sending the request until response processing completed.
 // TotalTime 返回从发送请求到响应处理完成的总耗时。
 func (r *Response) TotalTime() time.Duration {
+	if r.Request == nil {
+		return 0
+	}
 	if r.Request.trace != nil {
 		return r.Request.TraceInfo().TotalTime
 	}
 	if !r.receivedAt.IsZero() {
-		return r.receivedAt.Sub(r.Request.StartTime)
+		return traceDuration(r.receivedAt, r.Request.StartTime)
 	}
-	return r.Request.responseReturnTime.Sub(r.Request.StartTime)
+	return traceDuration(r.Request.responseReturnTime, r.Request.StartTime)
 }
 
 // ReceivedAt returns the time at which response processing completed.
@@ -204,7 +219,7 @@ func (r *Response) ReceivedAt() time.Time {
 
 func (r *Response) setReceivedAt() {
 	r.receivedAt = time.Now()
-	if r.Request.trace != nil {
+	if r.Request != nil && r.Request.trace != nil {
 		r.Request.trace.update(func() {
 			r.Request.trace.endTime = r.receivedAt
 		})
@@ -214,27 +229,34 @@ func (r *Response) setReceivedAt() {
 // UnmarshalJson unmarshalls JSON response body into the specified object.
 // UnmarshalJson 使用 Client 配置的 JSON 解码器将响应体解析到 v。
 func (r *Response) UnmarshalJson(v any) error {
-	if r.Err != nil {
-		return r.Err
-	}
-	b, err := r.ToBytes()
-	if err != nil {
-		return err
-	}
-	return r.Request.client.jsonUnmarshal(b, v)
+	return r.unmarshalBody(v, false)
 }
 
 // UnmarshalXml unmarshalls XML response body into the specified object.
 // UnmarshalXml 使用 Client 配置的 XML 解码器将响应体解析到 v。
 func (r *Response) UnmarshalXml(v any) error {
-	if r.Err != nil {
-		return r.Err
-	}
+	return r.unmarshalBody(v, true)
+}
+
+func (r *Response) unmarshalBody(v any, asXML bool) error {
 	b, err := r.ToBytes()
 	if err != nil {
 		return err
 	}
-	return r.Request.client.xmlUnmarshal(b, v)
+	return r.client().decodeBody(b, v, asXML)
+}
+
+func (c *Client) decodeBody(b []byte, v any, asXML bool) error {
+	if asXML {
+		if c != nil && c.xmlUnmarshal != nil {
+			return c.xmlUnmarshal(b, v)
+		}
+		return xml.Unmarshal(b, v)
+	}
+	if c != nil && c.jsonUnmarshal != nil {
+		return c.jsonUnmarshal(b, v)
+	}
+	return json.Unmarshal(b, v)
 }
 
 // Unmarshal unmarshalls response body into the specified object according
@@ -248,14 +270,11 @@ func (r *Response) Unmarshal(v any) error {
 	if r.IsErrorState() {
 		return errors.New(r.Status)
 	}
-	v = util.GetPointer(v)
-	contentType := r.Header.Get("Content-Type")
-	if strings.Contains(contentType, "json") {
-		return r.UnmarshalJson(v)
-	} else if strings.Contains(contentType, "xml") {
-		return r.UnmarshalXml(v)
+	if v == nil {
+		return errors.New("req: nil unmarshal destination")
 	}
-	return r.UnmarshalJson(v)
+	ct := r.GetContentType()
+	return r.unmarshalBody(util.GetPointer(v), !util.IsJSONType(ct) && util.IsXMLType(ct))
 }
 
 // Into unmarshalls response body into the specified object according
@@ -269,12 +288,13 @@ func (r *Response) Into(v any) error {
 // SetBody 使用 body 替换缓存的响应体，不会改写底层 http.Response.Body。
 func (r *Response) SetBody(body []byte) {
 	r.body = body
+	r.bodyRead = body != nil
 }
 
 // SetBodyString replaces the cached response body with the bytes of body.
 // SetBodyString 使用 body 的字节内容替换缓存的响应体，不会改写底层 http.Response.Body。
 func (r *Response) SetBodyString(body string) {
-	r.body = []byte(body)
+	r.SetBody([]byte(body))
 }
 
 // Bytes returns the cached response body without reading from the underlying body.
@@ -312,7 +332,7 @@ func (r *Response) ToBytes() (body []byte, err error) {
 	if r.Err != nil {
 		return nil, r.Err
 	}
-	if r.body != nil {
+	if r.bodyRead {
 		return r.body, nil
 	}
 	if r.Response == nil || r.Response.Body == nil {
@@ -323,7 +343,7 @@ func (r *Response) ToBytes() (body []byte, err error) {
 		if err != nil {
 			r.Err = err
 		}
-		r.body = body
+		r.body, r.bodyRead = body, true
 	}()
 	contentLength := r.ContentLength
 	if r.Body == http.NoBody || r.Request != nil && r.Request.Method == http.MethodHead {
@@ -337,8 +357,8 @@ func (r *Response) ToBytes() (body []byte, err error) {
 	}
 	body, err = readResponseBody(r.Body, contentLength)
 	r.setReceivedAt()
-	if err == nil && r.Request.client.responseBodyTransformer != nil {
-		body, err = r.Request.client.responseBodyTransformer(body, r.Request, r)
+	if c := r.client(); err == nil && c != nil && c.responseBodyTransformer != nil {
+		body, err = c.responseBodyTransformer(body, r.Request, r)
 	}
 	return
 }
@@ -367,7 +387,14 @@ func readResponseBody(body io.Reader, contentLength int64) ([]byte, error) {
 // Request.EnableDump or another request-level dump method must have been called first.
 // Dump 返回捕获的请求与响应 dump；调用前必须启用对应的请求级 dump。
 func (r *Response) Dump() string {
-	return r.Request.getDumpBuffer().String()
+	if r.Request == nil {
+		return ""
+	}
+	r.Request.flushDump()
+	if r.Request.dumpBuffer == nil {
+		return ""
+	}
+	return r.Request.dumpBuffer.String()
 }
 
 // GetStatus returns the response status.

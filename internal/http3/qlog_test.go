@@ -60,8 +60,8 @@ func TestQlogSettings(t *testing.T) {
 		{[]byte{settingExtendedConnect, 0}, absent, off},
 	} {
 		var rec settingsRecorder
-		r := &countingByteReader{Reader: bytes.NewReader(tc.payload)}
-		if _, err := parseSettingsFrame(r, uint64(len(tc.payload)), 0, &rec); err != nil {
+		p := frameParser{r: bytes.NewReader(tc.payload)}
+		if _, err := p.parseSettingsFrame(uint64(len(tc.payload)), &rec); err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(rec.frame.Datagram, tc.datagram) || !reflect.DeepEqual(rec.frame.ExtendedConnect, tc.connect) {

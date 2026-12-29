@@ -42,18 +42,6 @@ func valueOrDefault(value, def string) string {
 	return def
 }
 
-// outgoingLength reports the Content-Length of this outgoing (Client) request.
-// It maps 0 into -1 (unknown) when the Body is non-nil.
-func outgoingLength(r *http.Request) int64 {
-	if r.Body == nil || r.Body == NoBody {
-		return 0
-	}
-	if r.ContentLength != 0 {
-		return r.ContentLength
-	}
-	return -1
-}
-
 // errMissingHost is returned by Write when there is no Host or URL present in
 // the Request.
 var errMissingHost = errors.New("http: Request.Write on Request with no Host or URL set")
@@ -74,7 +62,7 @@ var reqWriteExcludeHeader = map[string]bool{
 // This is used by the Transport (via
 // transferWriter.shouldSendChunkedRequestBody) to determine whether
 // we try to test-read a byte from a non-nil Request.Body when
-// Request.outgoingLength() returns -1. See the comments in
+// header.ContentLength returns -1. See the comments in
 // shouldSendChunkedRequestBody.
 func requestMethodUsuallyLacksBody(method string) bool {
 	switch method {
@@ -92,7 +80,7 @@ func requestRequiresHTTP1(r *http.Request) bool {
 }
 
 func isReplayable(r *http.Request) bool {
-	if r.Body == nil || r.Body == NoBody || r.GetBody != nil {
+	if r.Body == nil || r.Body == http.NoBody || r.GetBody != nil {
 		switch valueOrDefault(r.Method, "GET") {
 		case "GET", "HEAD", "OPTIONS", "TRACE":
 			return true

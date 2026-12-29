@@ -1,7 +1,6 @@
 package req
 
 import (
-	"math"
 	"math/rand"
 	"time"
 )
@@ -24,14 +23,21 @@ type RetryHookFunc func(resp *Response, err error)
 // GetRetryIntervalFunc 根据响应和尝试序号计算下一次重试前的等待时间。
 type GetRetryIntervalFunc func(resp *Response, attempt int) time.Duration
 
-func backoffInterval(min, max time.Duration) GetRetryIntervalFunc {
-	base := float64(min)
-	capLevel := float64(max)
-	return func(resp *Response, attempt int) time.Duration {
-		temp := math.Min(capLevel, base*math.Exp2(float64(attempt)))
-		halfTemp := int64(temp / 2)
-		sleep := halfTemp + rand.Int63n(halfTemp)
-		return time.Duration(sleep)
+func backoffInterval(base, limit time.Duration) GetRetryIntervalFunc {
+	return func(_ *Response, attempt int) time.Duration {
+		if base <= 0 || limit <= 0 {
+			return 0
+		}
+		delay := limit
+		attempt = max(attempt, 0)
+		if base <= limit>>attempt { // Check the cap before shifting to avoid overflow.
+			delay = base << attempt
+		}
+		if delay == 1 {
+			return delay
+		}
+		half := int64(delay / 2)
+		return time.Duration(half + rand.Int63n(half))
 	}
 }
 

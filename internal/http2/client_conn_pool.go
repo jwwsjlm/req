@@ -7,8 +7,11 @@ package http2
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 )
 
@@ -33,36 +36,40 @@ type clientConnPool struct {
 	mu sync.Mutex // TODO: maybe switch to RWMutex
 	// TODO: add support for sharing conns based on cert names
 	// (e.g. share conn for googleapis.com and appspot.com)
-	conns        map[string][]*ClientConn // key is host:port
+	conns        map[string][]*ClientConn // host:port, prefixed with http:// for h2c
 	dialing      map[string]*dialCall     // currently in-flight dials
 	keys         map[*ClientConn][]string
 	addConnCalls map[string]*addConnCall // in-flight addConnIfNeeded calls
 }
 
 func (p *clientConnPool) GetClientConn(req *http.Request, addr string, dialOnMiss bool) (*ClientConn, error) {
+	key := addr
+	// Never include the private proxy part of a pool key in a trace.
+	addr, _, _ = strings.Cut(addr, "\x00")
+	if req.URL.Scheme == "http" {
+		key = "http://" + addr
+	}
 	// TODO(dneil): Dial a new connection when t.DisableKeepAlives is set?
 	if isConnectionCloseRequest(req) && dialOnMiss {
 		// It gets its own connection.
 		traceGetConn(req, addr)
 		const singleUse = true
-		cc, err := p.t.dialClientConn(req.Context(), addr, singleUse)
-		if err != nil {
-			return nil, err
-		}
-		return cc, nil
+		return p.t.dialClientConn(req.Context(), key, singleUse)
 	}
+	traced := false
 	for {
 		p.mu.Lock()
-		for _, cc := range p.conns[addr] {
+		for _, cc := range p.conns[key] {
 			if cc.ReserveNewRequest() {
 				// When a connection is presented to us by the net/http package,
 				// the GetConn hook has already been called.
 				// Don't call it a second time here.
-				if !cc.getConnCalled {
-					traceGetConn(req, addr)
-				}
+				called := cc.getConnCalled
 				cc.getConnCalled = false
 				p.mu.Unlock()
+				if !called && !traced {
+					traceGetConn(req, addr)
+				}
 				return cc, nil
 			}
 		}
@@ -70,11 +77,24 @@ func (p *clientConnPool) GetClientConn(req *http.Request, addr string, dialOnMis
 			p.mu.Unlock()
 			return nil, ErrNoCachedConn
 		}
-		traceGetConn(req, addr)
-		call := p.getStartDialLocked(req.Context(), addr)
+		if !traced {
+			p.mu.Unlock()
+			traceGetConn(req, addr)
+			traced = true
+			continue // The hook may have changed the pool.
+		}
+		call := p.getStartDialLocked(req.Context(), key)
 		p.mu.Unlock()
-		<-call.done
-		if shouldRetryDial(call, req) {
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-call.done:
+		}
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		// A canceled initiator must not fail other requests sharing the dial.
+		if call.ctx.Err() != nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) {
 			continue
 		}
 		cc, err := call.res, call.err
@@ -226,17 +246,10 @@ func (p *clientConnPool) MarkDead(cc *ClientConn) {
 
 func (p *clientConnPool) CloseIdleConnections() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	// TODO: don't close a cc if it was just added to the pool
-	// milliseconds ago and has never been used. There's currently
-	// a small race window with the HTTP/1 Transport's integration
-	// where it can add an idle conn just before using it, and
-	// somebody else can concurrently call CloseIdleConns and
-	// break some caller's RoundTrip.
-	for _, vv := range p.conns {
-		for _, cc := range vv {
-			cc.closeIfIdle()
-		}
+	conns := slices.Collect(maps.Keys(p.keys))
+	p.mu.Unlock()
+	for _, cc := range conns {
+		cc.closeIfIdle()
 	}
 }
 
@@ -253,29 +266,4 @@ func filterOutClientConn(in []*ClientConn, exclude *ClientConn) []*ClientConn {
 		in[len(in)-1] = nil
 	}
 	return out
-}
-
-// shouldRetryDial reports whether the current request should
-// retry dialing after the call finished unsuccessfully, for example
-// if the dial was canceled because of a context cancellation or
-// deadline expiry.
-func shouldRetryDial(call *dialCall, req *http.Request) bool {
-	if call.err == nil {
-		// No error, no need to retry
-		return false
-	}
-	if call.ctx == req.Context() {
-		// If the call has the same context as the request, the dial
-		// should not be retried, since any cancellation will have come
-		// from this request.
-		return false
-	}
-	if !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
-		// If the call error is not because of a context cancellation or a deadline expiry,
-		// the dial should not be retried.
-		return false
-	}
-	// Only retry if the error is a context cancellation error or deadline expiry
-	// and the context associated with the call was canceled or expired.
-	return call.ctx.Err() != nil
 }

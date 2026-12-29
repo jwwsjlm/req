@@ -48,6 +48,10 @@ type Request struct {
 	URL *urlpkg.URL
 
 	isMultiPart              bool
+	unReplayableBody         bool
+	unReplayableFile         bool
+	commonCookiesAdded       bool
+	commonFormAdded          bool
 	contentLength            int64
 	contentLengthSet         bool
 	disableAutoReadResponse  bool
@@ -63,7 +67,6 @@ type Request struct {
 	// maxResponseSize, when non-nil, overrides Client.maxResponseSize for this
 	// request. A pointed-to value of 0 means no limit for this request.
 	maxResponseSize    *int64
-	unReplayableBody   io.ReadCloser
 	retryOption        *RetryOption
 	dumpOptions        *DumpOptions
 	marshalBody        any
@@ -114,46 +117,31 @@ func (r *Request) TraceInfo() TraceInfo {
 		endTime = r.responseReturnTime
 	}
 
-	if !ts.tlsHandshakeStart.IsZero() {
-		if !ts.tlsHandshakeDone.IsZero() {
-			ti.TLSHandshakeTime = traceDuration(ts.tlsHandshakeDone, ts.tlsHandshakeStart)
-		} else {
-			ti.TLSHandshakeTime = traceDuration(endTime, ts.tlsHandshakeStart)
-		}
+	if ts.tlsHandshakeDone.IsZero() {
+		ts.tlsHandshakeDone = endTime
 	}
+	ti.TLSHandshakeTime = traceDuration(ts.tlsHandshakeDone, ts.tlsHandshakeStart)
 
 	traceStart := ts.getConn
 	if traceStart.IsZero() {
 		traceStart = r.StartTime
 	}
-	if ts.gotConnInfo.Reused {
-		ti.TotalTime = traceDuration(endTime, traceStart)
-	} else {
-		if ts.dnsStart.IsZero() {
-			ti.TotalTime = traceDuration(endTime, r.StartTime)
-		} else {
-			ti.TotalTime = traceDuration(endTime, ts.dnsStart)
-		}
+	totalStart := ts.dnsStart
+	if ti.IsConnReused {
+		totalStart = traceStart
+	} else if totalStart.IsZero() {
+		totalStart = r.StartTime
 	}
+	ti.TotalTime = traceDuration(endTime, totalStart)
 
 	dnsDone := ts.dnsDone
 	if dnsDone.IsZero() {
 		dnsDone = endTime
 	}
 
-	if !ts.dnsStart.IsZero() {
-		ti.DNSLookupTime = traceDuration(dnsDone, ts.dnsStart)
-	}
-
-	// Only calculate on successful connections
-	if !ts.connectDone.IsZero() {
-		ti.TCPConnectTime = traceDuration(ts.connectDone, dnsDone)
-	}
-
-	// Only calculate on successful connections
-	if !ts.gotConn.IsZero() {
-		ti.ConnectTime = traceDuration(ts.gotConn, traceStart)
-	}
+	ti.DNSLookupTime = traceDuration(dnsDone, ts.dnsStart)
+	ti.TCPConnectTime = traceDuration(ts.connectDone, dnsDone)
+	ti.ConnectTime = traceDuration(ts.gotConn, traceStart)
 
 	// Only calculate on successful connections
 	if !ts.gotFirstResponseByte.IsZero() {
@@ -202,14 +190,7 @@ func (r *Request) SetURL(url string) *Request {
 // SetFormDataFromValues 将 data 中的每个值追加到表单数据；不允许携带请求体的
 // HTTP 方法不会发送这些数据。
 func (r *Request) SetFormDataFromValues(data urlpkg.Values) *Request {
-	if r.FormData == nil {
-		r.FormData = urlpkg.Values{}
-	}
-	for k, v := range data {
-		for _, kv := range v {
-			r.FormData.Add(k, kv)
-		}
-	}
+	r.FormData = appendURLValues(r.FormData, data)
 	return r
 }
 
@@ -272,15 +253,7 @@ func (r *Request) SetQueryString(query string) *Request {
 		r.client.log.Warnf("failed to parse query string (%s): %v", query, err)
 		return r
 	}
-	if r.QueryParams == nil {
-		r.QueryParams = make(urlpkg.Values)
-	}
-	for p, v := range params {
-		for _, pv := range v {
-			r.QueryParams.Add(p, pv)
-		}
-	}
-	return r
+	return r.SetQueryParamsFromValues(params)
 }
 
 // SetQueryParamsFromValues sets query parameters from a url.Values map.
@@ -290,14 +263,7 @@ func (r *Request) SetQueryString(query string) *Request {
 // SetQueryParamsFromValues 将 url.Values 中的全部值追加到当前请求的 URL 查询参数，
 // 可直接接收 go-querystring 等库生成的结果。
 func (r *Request) SetQueryParamsFromValues(params urlpkg.Values) *Request {
-	if r.QueryParams == nil {
-		r.QueryParams = make(urlpkg.Values)
-	}
-	for p, v := range params {
-		for _, pv := range v {
-			r.QueryParams.Add(p, pv)
-		}
-	}
+	r.QueryParams = appendURLValues(r.QueryParams, params)
 	return r
 }
 
@@ -322,38 +288,36 @@ func (r *Request) SetQueryParamsFromStruct(v any) *Request {
 // SetFileReader 将 reader 作为名为 paramName、文件名为 filename 的 multipart 文件上传。
 // 该读取器不可重放，因此为此请求启用重试会在发送前返回错误。
 func (r *Request) SetFileReader(paramName, filename string, reader io.Reader) *Request {
-	if rc, ok := reader.(io.ReadCloser); ok {
-		r.unReplayableBody = rc
-	} else {
-		r.unReplayableBody = io.NopCloser(reader)
-	}
-	r.SetFileUpload(FileUpload{
-		ParamName: paramName,
-		FileName:  filename,
-		GetFileContent: func() (io.ReadCloser, error) {
-			return r.unReplayableBody, nil
-		},
-	})
-	return r
+	return r.SetMultipartField(paramName, filename, "", reader)
 }
 
 // SetMultipartField sets up a multipart form part from a reader with an explicit Content-Type.
 //
 // SetMultipartField 将 reader 作为 multipart 文件字段上传，并显式设置字段名、文件名和
-// Content-Type。
+// Content-Type。需要重试时请用 SetFileUpload 提供可重新打开的内容。
 func (r *Request) SetMultipartField(paramName, filename, contentType string, reader io.Reader) *Request {
-	r.SetFileUpload(FileUpload{
-		ParamName:   paramName,
-		FileName:    filename,
-		ContentType: contentType,
-		GetFileContent: func() (io.ReadCloser, error) {
-			if rc, ok := reader.(io.ReadCloser); ok {
-				return rc, nil
-			}
-			return io.NopCloser(reader), nil
-		},
+	r.unReplayableFile = true
+	return r.SetFileUpload(FileUpload{
+		ParamName:      paramName,
+		FileName:       filename,
+		ContentType:    contentType,
+		GetFileContent: singleUseReader(reader),
 	})
-	return r
+}
+
+func singleUseReader(reader io.Reader) GetContentFunc {
+	rc, ok := reader.(io.ReadCloser)
+	if !ok {
+		rc = io.NopCloser(reader)
+	}
+	return func() (io.ReadCloser, error) { return rc, nil }
+}
+
+func (r *Request) hasUnreplayableBody() bool {
+	if r.isMultiPart {
+		return r.unReplayableFile
+	}
+	return r.unReplayableBody
 }
 
 // SetFileBytes set up a multipart form with given []byte to upload.
@@ -780,11 +744,7 @@ func (r *Request) SetQueryParamAny(key string, value any) *Request {
 //
 // AddQueryParam 为 URL 查询参数 key 追加一个 value，保留该键已有的值。
 func (r *Request) AddQueryParam(key, value string) *Request {
-	if r.QueryParams == nil {
-		r.QueryParams = make(urlpkg.Values)
-	}
-	r.QueryParams.Add(key, value)
-	return r
+	return r.AddQueryParams(key, value)
 }
 
 // AddQueryParams add one or more values of specified URL query parameter for the request.
@@ -794,9 +754,7 @@ func (r *Request) AddQueryParams(key string, values ...string) *Request {
 	if r.QueryParams == nil {
 		r.QueryParams = make(urlpkg.Values)
 	}
-	vs := r.QueryParams[key]
-	vs = append(vs, values...)
-	r.QueryParams[key] = vs
+	r.QueryParams[key] = append(r.QueryParams[key], values...)
 	return r
 }
 
@@ -881,7 +839,7 @@ func closeRetryResponseBody(resp *Response) {
 		return
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength <= maxRetryBodyDrainSize {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.CopyN(io.Discard, resp.Body, maxRetryBodyDrainSize)
 	}
 	_ = resp.Body.Close()
 }
@@ -919,7 +877,7 @@ func (r *Request) Do(ctx ...context.Context) *Response {
 	if r.error != nil {
 		return r.newErrorResponse(r.error)
 	}
-	if r.retryOption != nil && r.retryOption.MaxRetries != 0 && r.unReplayableBody != nil { // retryable request should not have unreplayable Body
+	if r.retryOption != nil && r.retryOption.MaxRetries != 0 && r.hasUnreplayableBody() {
 		return r.newErrorResponse(errRetryableWithUnReplayableBody)
 	}
 	resp, _ := r.do()
@@ -957,15 +915,15 @@ func (r *Request) prepareRetry(resp *Response, err error) error {
 	}
 
 	if r.dumpBuffer != nil {
+		r.flushDump()
 		r.dumpBuffer.Reset()
 	}
 	if r.trace != nil {
 		r.trace = &clientTrace{}
 	}
 	if resp != nil {
-		resp.body = nil
-		resp.result = nil
-		resp.error = nil
+		resp.SetBody(nil)
+		resp.result, resp.errorResult = nil, false
 	}
 	return nil
 }
@@ -1002,19 +960,11 @@ retry:
 		if r.Headers == nil {
 			r.Headers = make(http.Header)
 		}
-		for _, f := range r.client.udBeforeRequest {
-			if err = f(r.client, r); err != nil {
-				if ok, retryErr := r.tryRetry(&resp, err); retryErr != nil {
-					err = retryErr
-					return
-				} else if ok {
-					continue retry
+		for _, group := range [][]RequestMiddleware{r.client.udBeforeRequest, r.client.beforeRequest} {
+			for _, f := range group {
+				if err = f(r.client, r); err == nil {
+					continue
 				}
-				return
-			}
-		}
-		for _, f := range r.client.beforeRequest {
-			if err = f(r.client, r); err != nil {
 				if ok, retryErr := r.tryRetry(&resp, err); retryErr != nil {
 					err = retryErr
 					return
@@ -1233,17 +1183,11 @@ func (r *Request) SetBody(body any) *Request {
 	if body == nil {
 		return r
 	}
+	r.Body, r.GetBody, r.marshalBody, r.unReplayableBody = nil, nil, nil, false
 	switch b := body.(type) {
-	case io.ReadCloser:
-		r.unReplayableBody = b
-		r.GetBody = func() (io.ReadCloser, error) {
-			return r.unReplayableBody, nil
-		}
 	case io.Reader:
-		r.unReplayableBody = io.NopCloser(b)
-		r.GetBody = func() (io.ReadCloser, error) {
-			return r.unReplayableBody, nil
-		}
+		r.unReplayableBody = true
+		r.GetBody = singleUseReader(b)
 	case []byte:
 		r.SetBodyBytes(b)
 	case string:
@@ -1268,11 +1212,16 @@ func (r *Request) SetBody(body any) *Request {
 //
 // SetBodyBytes 将 body 设置为请求体，并配置 GetBody 以便重试等场景重新读取这些字节。
 func (r *Request) SetBodyBytes(body []byte) *Request {
+	r.marshalBody, r.unReplayableBody = nil, false
+	r.setBodyBytes(body)
+	return r
+}
+
+func (r *Request) setBodyBytes(body []byte) {
 	r.Body = body
 	r.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
-	return r
 }
 
 // SetBodyString set the request Body as string.
@@ -1519,7 +1468,16 @@ func (r *Request) EnableDumpToFile(filename string) *Request {
 	return r.EnableDump()
 }
 
+func (r *Request) flushDump() {
+	if r.dumpOptions != nil && r.dumpOptions.Async {
+		if d, ok := r.Context().Value(dump.DumperKey).(*dump.Dumper); ok {
+			d.Flush()
+		}
+	}
+}
+
 func (r *Request) closeDumpOutput() {
+	r.flushDump()
 	if r.dumpOutputCloser == nil {
 		return
 	}

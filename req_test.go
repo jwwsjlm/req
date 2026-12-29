@@ -121,11 +121,13 @@ func handlePost(w http.ResponseWriter, r *http.Request) {
 	case "/raw-upload":
 		io.Copy(io.Discard, r.Body)
 	case "/file-text":
-		r.ParseMultipartForm(10e6)
-		files := r.MultipartForm.File["file"]
-		file, _ := files[0].Open()
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
 		b, _ := io.ReadAll(file)
-		r.ParseForm()
 		if a := r.FormValue("attempt"); a != "" && a != "2" {
 			w.WriteHeader(http.StatusInternalServerError)
 		}

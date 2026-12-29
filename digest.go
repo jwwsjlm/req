@@ -137,7 +137,26 @@ func (da *digestAuth) HttpRoundTripWrapper(rt http.RoundTripper) HttpRoundTripFu
 	})
 }
 
-// findDigestChallenge 沿用依赖库解析器，只补齐 RFC 7616 的 qop 空白与必填 nonce 校验。
+// Normalize whitespace outside quoted parameters without changing the challenge data.
+func digestWhitespace(header string) string {
+	if !strings.Contains(header, "\t") {
+		return header
+	}
+	b := []byte(header)
+	quoted := false
+	for i := 0; i < len(b); i++ {
+		switch {
+		case quoted && b[i] == '\\':
+			i++
+		case b[i] == '"':
+			quoted = !quoted
+		case !quoted && b[i] == '\t':
+			b[i] = ' '
+		}
+	}
+	return string(b)
+}
+
 // 在 CanDigest 之前规范化，避免漏掉 "future, auth" 中可用的 auth。
 func findDigestChallenge(headers http.Header) (*digest.Challenge, error) {
 	lastErr := digest.ErrNoChallenge
@@ -145,7 +164,7 @@ func findDigestChallenge(headers http.Header) (*digest.Challenge, error) {
 		if !digest.IsDigest(header) {
 			continue
 		}
-		challenge, err := digest.ParseChallenge(header)
+		challenge, err := digest.ParseChallenge(digestWhitespace(header))
 		if err != nil {
 			lastErr = err
 			continue

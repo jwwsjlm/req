@@ -2,9 +2,10 @@ package main
 
 import (
 	"fmt"
-	"github.com/jwwsjlm/req/v3"
 	"io"
 	"time"
+
+	"github.com/jwwsjlm/req/v3"
 )
 
 type SlowReader struct {
@@ -21,11 +22,8 @@ func (r *SlowReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	time.Sleep(1 * time.Millisecond)
-	n := len(p)
-	if r.n+n >= r.Size {
-		n = r.Size - r.n
-	}
-	for i := 0; i < n; i++ {
+	n := min(len(p), r.Size-r.n)
+	for i := range n {
 		p[i] = 'h'
 	}
 	r.n += n

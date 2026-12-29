@@ -31,7 +31,7 @@ jobs:
         go-version: '1.26.10'
         cache: true
     - name: Test
-      run: go test ./... -coverprofile=coverage.txt
+      run: go test ./... ./internal/testdata -coverprofile=coverage.txt
     - name: Test example modules
       shell: bash
       run: |

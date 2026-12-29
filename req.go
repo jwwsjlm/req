@@ -2,7 +2,6 @@ package req
 
 import (
 	"bytes"
-	"fmt"
 	"net/http"
 	"net/url"
 )
@@ -23,17 +22,6 @@ type ContentDisposition struct {
 func (c *ContentDisposition) Add(key, value string) *ContentDisposition {
 	c.kv = append(c.kv, kv{Key: key, Value: value})
 	return c
-}
-
-func (c *ContentDisposition) string() string {
-	if c == nil {
-		return ""
-	}
-	s := ""
-	for _, kv := range c.kv {
-		s += fmt.Sprintf("; %s=%q", kv.Key, kv.Value)
-	}
-	return s
 }
 
 // FileUpload represents a "form-data" multipart
@@ -88,16 +76,21 @@ type DownloadInfo struct {
 type DownloadCallback func(info DownloadInfo)
 
 func cloneUrlValues(v url.Values) url.Values {
-	if v == nil {
-		return nil
+	return url.Values(http.Header(v).Clone())
+}
+
+func appendURLValues(dst, src url.Values) url.Values {
+	if dst == nil {
+		dst = make(url.Values, len(src))
 	}
-	vv := make(url.Values)
-	for key, values := range v {
-		for _, value := range values {
-			vv.Add(key, value)
+	for k, values := range src {
+		if len(values) == 1 {
+			dst.Add(k, values[0])
+		} else if len(values) > 1 {
+			dst[k] = append(dst[k], values...)
 		}
 	}
-	return vv
+	return dst
 }
 
 // convertHeaderToString converts http header to a string.

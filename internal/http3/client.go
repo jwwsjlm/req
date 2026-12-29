@@ -9,15 +9,15 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/textproto"
+	"sync"
 	"time"
 
 	"github.com/jwwsjlm/req/v3/internal/dump"
+	"github.com/jwwsjlm/req/v3/internal/header"
 	"github.com/jwwsjlm/req/v3/internal/transport"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3/qlog"
 	"github.com/quic-go/quic-go/quicvarint"
-
-	"github.com/quic-go/qpack"
 )
 
 const (
@@ -30,7 +30,6 @@ const (
 )
 
 const (
-	defaultUserAgent              = "quic-go HTTP/3"
 	defaultMaxResponseHeaderBytes = 10 * 1 << 20 // 10 MB
 )
 
@@ -51,70 +50,20 @@ type ClientConn struct {
 	*transport.Options
 	conn *Conn
 
-	// Enable support for HTTP/3 datagrams (RFC 9297).
-	// If a QUICConfig is set, datagram support also needs to be enabled on the QUIC layer by setting enableDatagrams.
-	enableDatagrams bool
-
-	// Enable Extended CONNECT (RFC 9220).
-	enableExtendedConnect bool
-
-	// Additional HTTP/3 settings.
-	// It is invalid to specify any settings defined by RFC 9114 (HTTP/3) and RFC 9297 (HTTP Datagrams).
-	additionalSettings map[uint64]uint64
-
-	// maxResponseHeaderBytes specifies a limit on how many response bytes are
-	// allowed in the server's response header.
-	maxResponseHeaderBytes int
-
-	// disableCompression, if true, prevents the Transport from requesting compression with an
-	// "Accept-Encoding: gzip" request header when the Request contains no existing Accept-Encoding value.
-	// If the Transport requests gzip on its own and gets a gzipped response, it's transparently
-	// decoded in the Response.Body.
-	// However, if the user explicitly requested gzip it is not automatically uncompressed.
-	disableCompression bool
-
-	logger *slog.Logger
-
+	settings      settingsFrame
+	logger        *slog.Logger
 	requestWriter *requestWriter
-	decoder       *qpack.Decoder
 }
 
 var _ http.RoundTripper = &ClientConn{}
 
-func newClientConn(
-	opts *transport.Options,
-	conn *quic.Conn,
-	enableDatagrams bool,
-	enableExtendedConnect bool,
-	additionalSettings map[uint64]uint64,
-	maxResponseHeaderBytes int,
-	disableCompression bool,
-	logger *slog.Logger,
-) *ClientConn {
-	c := &ClientConn{
-		Options:               opts,
-		enableDatagrams:       enableDatagrams,
-		enableExtendedConnect: enableExtendedConnect,
-		additionalSettings:    additionalSettings,
-		disableCompression:    disableCompression,
-		logger:                logger,
+func (t *Transport) newClientConn(conn *quic.Conn) *ClientConn {
+	opts := t.Options
+	if opts == nil {
+		opts = &transport.Options{}
 	}
-	if maxResponseHeaderBytes <= 0 {
-		c.maxResponseHeaderBytes = defaultMaxResponseHeaderBytes
-	} else {
-		c.maxResponseHeaderBytes = maxResponseHeaderBytes
-	}
-	c.decoder = qpack.NewDecoder()
-	c.requestWriter = newRequestWriter()
-	c.conn = newConnection(
-		conn.Context(),
-		conn,
-		c.enableDatagrams,
-		false, // client
-		c.logger,
-		0,
-		opts,
-	)
+	c := &ClientConn{Options: opts, settings: t.settings(), logger: t.Logger, requestWriter: newRequestWriter()}
+	c.conn = newConnection(conn, c)
 	// send the SETTINGs frame, using 0-RTT data, if possible
 	go func() {
 		if err := c.setupConn(); err != nil {
@@ -127,17 +76,17 @@ func newClientConn(
 	return c
 }
 
-// handleUnidirectionalStream handles an incoming unidirectional stream.
-func (c *ClientConn) handleUnidirectionalStream(str *quic.ReceiveStream) {
-	c.conn.handleUnidirectionalStream(str)
-}
-
 // OpenRequestStream opens a new request stream on the HTTP/3 connection.
 func (c *ClientConn) OpenRequestStream(ctx context.Context) (*RequestStream, error) {
-	return c.conn.openRequestStream(ctx, c.requestWriter, nil, c.disableCompression, c.maxResponseHeaderBytes)
+	return c.conn.openRequestStream(ctx, c.requestWriter, nil, int(c.settings.MaxFieldSectionSize))
 }
 
 func (c *ClientConn) setupConn() error {
+	// Low-level constructors can also be given a pre-established QUIC connection.
+	settings := c.settings
+	if err := settings.validate(); err != nil {
+		return err
+	}
 	// open the control stream
 	str, err := c.conn.OpenUniStream()
 	if err != nil {
@@ -146,12 +95,6 @@ func (c *ClientConn) setupConn() error {
 	b := make([]byte, 0, 64)
 	b = quicvarint.Append(b, streamTypeControlStream)
 	// send the SETTINGS frame
-	settings := settingsFrame{
-		Datagram:            c.enableDatagrams,
-		ExtendedConnect:     c.enableExtendedConnect,
-		Other:               c.additionalSettings,
-		MaxFieldSectionSize: int64(c.maxResponseHeaderBytes),
-	}
 	typeLen := len(b)
 	b = settings.Append(b)
 	if c.conn.qlogger != nil {
@@ -167,15 +110,23 @@ func (c *ClientConn) setupConn() error {
 
 // RoundTrip executes a request and returns a response
 func (c *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
-	rsp, err := c.roundTrip(req)
-	if err != nil && req.Context().Err() != nil {
-		// if the context was canceled, return the context cancellation error
-		err = req.Context().Err()
+	closeBody := requestCloser(req)
+	rsp, err := c.roundTrip(req, closeBody)
+	if err != nil {
+		closeBody()
 	}
 	return rsp, err
 }
 
-func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
+func requestCloser(req *http.Request) func() {
+	body := req.Body
+	if body == nil || body == http.NoBody {
+		return func() {}
+	}
+	return sync.OnceFunc(func() { body.Close() })
+}
+
+func (c *ClientConn) roundTrip(req *http.Request, closeBody func()) (*http.Response, error) {
 	// Immediately send out this request, if this is a 0-RTT request.
 	switch req.Method {
 	case MethodGet0RTT:
@@ -192,6 +143,8 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		// wait for the handshake to complete
 		select {
 		case <-c.conn.HandshakeComplete():
+		case <-c.conn.Context().Done():
+			return nil, &errConnUnusable{e: context.Cause(c.conn.Context())}
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
 		}
@@ -204,6 +157,8 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		// wait for the server's SETTINGS frame to arrive
 		select {
 		case <-c.conn.ReceivedSettings():
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
 		case <-connCtx.Done():
 			return nil, context.Cause(connCtx)
 		}
@@ -217,8 +172,7 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		req.Context(),
 		c.requestWriter,
 		reqDone,
-		c.disableCompression,
-		c.maxResponseHeaderBytes,
+		int(c.settings.MaxFieldSectionSize),
 	)
 	if err != nil {
 		return nil, &errConnUnusable{e: err}
@@ -228,23 +182,30 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 	// This go routine keeps running even after RoundTripOpt() returns.
 	// It is shut down when the application is done processing the body.
 	done := make(chan struct{})
+	ctx := req.Context()
 	go func() {
 		defer close(done)
 		select {
-		case <-req.Context().Done():
+		case <-ctx.Done():
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+			closeBody()
 		case <-reqDone:
 		}
 	}()
 
-	rsp, err := c.doRequest(req, str)
+	rsp, err := c.doRequest(req, str, closeBody)
 	if err != nil { // if any error occurred
+		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		close(reqDone)
 		<-done
+		if req.Context().Err() != nil {
+			return nil, req.Context().Err()
+		}
 		return nil, maybeReplaceError(err)
 	}
-	return rsp, maybeReplaceError(err)
+	return rsp, nil
 }
 
 // ReceivedSettings returns a channel that is closed once the server's HTTP/3 settings were received.
@@ -270,97 +231,71 @@ func (c *ClientConn) Context() context.Context {
 	return c.conn.Context()
 }
 
-// cancelingReader reads from the io.Reader.
-// It cancels writing on the stream if any error other than io.EOF occurs.
-type cancelingReader struct {
-	r   io.Reader
-	str *RequestStream
-}
-
-func (r *cancelingReader) Read(b []byte) (int, error) {
-	n, err := r.r.Read(b)
-	if err != nil && err != io.EOF {
-		r.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
-	}
-	return n, err
-}
-
-func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, contentLength int64, dumps []*dump.Dumper) error {
-	defer body.Close()
-	buf := make([]byte, bodyCopyBufferSize)
-	sr := &cancelingReader{str: str, r: body}
+func (c *ClientConn) sendRequestBody(str *RequestStream, body io.Reader, contentLength int64, dumps []*dump.Dumper) error {
 	var w io.Writer = str
-	if len(dumps) > 0 {
+	for _, d := range dumps {
+		if d.RequestBody() {
+			w = d.WrapRequestBodyWriter(w)
+		}
+	}
+	var src io.Reader = body
+	if contentLength >= 0 {
+		src = io.LimitReader(body, contentLength)
+	}
+	buf := make([]byte, bodyCopyBufferSize)
+	n, err := io.CopyBuffer(w, src, buf)
+	if err == nil && n > 0 {
 		for _, d := range dumps {
-			w = io.MultiWriter(w, d.RequestBodyOutput())
+			if d.RequestBody() {
+				d.DumpDefault([]byte("\r\n\r\n"))
+			}
 		}
 	}
-	writeTail := func() {
-		for _, d := range dumps {
-			d.Output().Write([]byte("\r\n\r\n"))
+	if err == nil && contentLength >= 0 {
+		if n != contentLength {
+			return fmt.Errorf("http: ContentLength=%d with Body length %d", contentLength, n)
 		}
-	}
-	if contentLength == -1 {
-		written, err := io.CopyBuffer(w, sr, buf)
-		if len(dumps) > 0 && err == nil && written > 0 {
-			writeTail()
+		// A single extra byte proves the mismatch, even for an unbounded source.
+		if _, err := io.ReadFull(body, buf[:1]); err != io.EOF {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("http: Body longer than ContentLength=%d", contentLength)
 		}
-		return err
-	}
-
-	// make sure we don't send more bytes than the content length
-	n, err := io.CopyBuffer(str, io.LimitReader(sr, contentLength), buf)
-	if err != nil {
-		return err
-	} else {
-		if len(dumps) > 0 && n > 0 {
-			writeTail()
-		}
-	}
-	var extra int64
-	extra, err = io.CopyBuffer(io.Discard, sr, buf)
-	n += extra
-	if n > contentLength {
-		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
-		return fmt.Errorf("http: ContentLength=%d with Body length %d", contentLength, n)
 	}
 	return err
 }
 
-func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
+func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, closeBody func()) (*http.Response, error) {
 	trace := httptrace.ContextClientTrace(req.Context())
-	var sendingReqFailed bool
 	if err := str.sendRequestHeader(req); err != nil {
 		traceWroteRequest(trace, err)
-		if c.logger != nil {
-			c.logger.Debug("error writing request", "error", err)
-		}
-		sendingReqFailed = true
+		return nil, err
 	}
-	if !sendingReqFailed {
-		if req.Body == nil {
-			traceWroteRequest(trace, nil)
+	var uploadErr chan error
+	if req.Body == nil || req.Body == http.NoBody {
+		traceWroteRequest(trace, nil)
+		str.Close()
+	} else {
+		uploadErr = make(chan error, 1)
+		body, length := req.Body, header.ContentLength(req)
+		dumps := dump.GetDumpers(req.Context(), c.Dump)
+		go func() {
+			err := c.sendRequestBody(str, body, length, dumps)
+			closeBody()
+			traceWroteRequest(trace, err)
+			if err != nil {
+				// A server may stop the upload and still send a valid early response.
+				var streamErr *quic.StreamError
+				if !errors.As(err, &streamErr) || !streamErr.Remote {
+					uploadErr <- err
+					str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+				}
+				str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+				return
+			}
 			str.Close()
-		} else {
-			// send the request body asynchronously
-			go func() {
-				contentLength := int64(-1)
-				// According to the documentation for http.Request.ContentLength,
-				// a value of 0 with a non-nil Body is also treated as unknown content length.
-				if req.ContentLength > 0 {
-					contentLength = req.ContentLength
-				}
-				dumps := dump.GetDumpers(req.Context(), c.Dump)
-				err := c.sendRequestBody(str, req.Body, contentLength, dumps)
-				traceWroteRequest(trace, err)
-				if err != nil {
-					if c.logger != nil {
-						c.logger.Debug("error writing request", "error", err)
-					}
-				}
-				str.Close()
-			}()
-		}
+		}()
 	}
 
 	// copy from net/http: support 1xx responses
@@ -369,6 +304,11 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 	for {
 		var err error
 		res, err = str.ReadResponse()
+		select {
+		case writeErr := <-uploadErr:
+			return nil, writeErr
+		default:
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -383,7 +323,11 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 				str.CancelWrite(quic.StreamErrorCode(ErrCodeExcessiveLoad))
 				return nil, errors.New("http3: too many 1xx informational responses")
 			}
-			traceGot1xxResponse(trace, resCode, textproto.MIMEHeader(res.Header))
+			if trace != nil && trace.Got1xxResponse != nil {
+				if err := trace.Got1xxResponse(resCode, textproto.MIMEHeader(res.Header)); err != nil {
+					return nil, err
+				}
+			}
 			if resCode == http.StatusContinue {
 				traceGot100Continue(trace)
 			}
@@ -425,5 +369,5 @@ type RawClientConn struct {
 // HandleUnidirectionalStream handles an incoming unidirectional stream.
 // This should be called for each unidirectional stream accepted from the QUIC connection.
 func (c *RawClientConn) HandleUnidirectionalStream(str *quic.ReceiveStream) {
-	c.handleUnidirectionalStream(str)
+	c.conn.handleUnidirectionalStream(str)
 }

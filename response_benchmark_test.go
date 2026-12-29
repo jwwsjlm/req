@@ -42,3 +42,26 @@ func byteSizeName(size int) string {
 	}
 	return "small"
 }
+
+// BenchmarkResponseAutoHTML includes content-type handling, decoding, reading and caching.
+func BenchmarkResponseAutoHTML(b *testing.B) {
+	r := C().R()
+	for _, size := range []int{1024, 8 << 10, 64 << 10} {
+		data := bytes.Repeat([]byte("<p>some text</p>"), size/16)
+		b.Run(byteSizeName(size), func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				resp := &Response{Request: r, Response: &http.Response{
+					Header: http.Header{"Content-Type": {"text/html"}},
+					Body:   io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data)),
+				}}
+				r.client.Transport.autoDecodeResponseBody(resp.Response)
+				got, err := resp.ToBytes()
+				if err != nil || !bytes.Equal(got, data) {
+					b.Fatal("body mismatch", err)
+				}
+			}
+		})
+	}
+}

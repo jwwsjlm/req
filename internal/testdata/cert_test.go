@@ -2,28 +2,33 @@ package testdata
 
 import (
 	"crypto/tls"
-	. "github.com/onsi/ginkgo"
-	. "github.com/onsi/gomega"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
 )
 
-var _ = Describe("certificates", func() {
-	It("returns certificates", func() {
-		ln, err := tls.Listen("tcp", "localhost:4433", GetTLSConfig())
-		Expect(err).ToNot(HaveOccurred())
-
-		go func() {
-			defer GinkgoRecover()
-			conn, err := ln.Accept()
-			Expect(err).ToNot(HaveOccurred())
-			defer conn.Close()
-			_, err = conn.Write([]byte("foobar"))
-			Expect(err).ToNot(HaveOccurred())
-		}()
-
-		conn, err := tls.Dial("tcp", "localhost:4433", &tls.Config{RootCAs: GetRootCA()})
-		Expect(err).ToNot(HaveOccurred())
-		data, err := io.ReadAll(conn)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(string(data)).To(Equal("foobar"))
-	})
-})
+func TestLocalCertificate(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "foobar")
+	}))
+	srv.TLS = GetTLSConfig()
+	srv.StartTLS()
+	defer srv.Close()
+	tr := srv.Client().Transport.(*http.Transport)
+	tr.TLSClientConfig = &tls.Config{
+		RootCAs: GetRootCA(), ServerName: "localhost",
+		// The fixed fixture is valid from August 2020 to August 2030.
+		Time: func() time.Time { return time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC) },
+	}
+	resp, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || string(data) != "foobar" || len(resp.TLS.VerifiedChains) == 0 {
+		t.Fatalf("body=%q err=%v", data, err)
+	}
+}

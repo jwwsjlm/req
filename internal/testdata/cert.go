@@ -3,6 +3,7 @@ package testdata
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"os"
 	"path"
 	"runtime"
 )
@@ -23,7 +24,7 @@ func GetCertificatePaths() (string, string) {
 	return path.Join(certPath, "cert.pem"), path.Join(certPath, "priv.key")
 }
 
-// GetTLSConfig returns a tls config for quic.clemente.io
+// GetTLSConfig returns the localhost test certificate.
 func GetTLSConfig() *tls.Config {
 	cert, err := tls.LoadX509KeyPair(GetCertificatePaths())
 	if err != nil {

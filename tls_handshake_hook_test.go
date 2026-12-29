@@ -3,6 +3,7 @@ package req
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -55,6 +56,35 @@ func TestCustomTLSHandshakeIndependentSuccessClosesPlainConn(t *testing.T) {
 	serverConn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := serverConn.Read(make([]byte, 1)); err == nil {
 		t.Fatal("hook returned an independent connection without closing plainConn")
+	}
+}
+
+func TestHistoricalTLSDeadline(t *testing.T) {
+	for _, force := range []int{1, 2} {
+		for _, viaHook := range []bool{true, false} {
+			c := C().SetTimeout(3 * time.Second)
+			tr := c.Transport.SetProxy(nil).SetTLSHandshakeTimeout(20 * time.Millisecond)
+			if force == 1 {
+				tr.EnableForceHTTP1()
+			} else {
+				tr.EnableForceHTTP2()
+			}
+			raw, peer := net.Pipe()
+			tr.SetDial(func(context.Context, string, string) (net.Conn, error) { return raw, nil })
+			if viaHook {
+				tr.SetTLSHandshake(func(ctx context.Context, _ string, _ net.Conn) (net.Conn, *tls.ConnectionState, error) {
+					<-ctx.Done()
+					return nil, nil, ctx.Err()
+				})
+			}
+			_, err := c.R().Get("https://example.test")
+			var timeout tlsHandshakeTimeoutError
+			if !errors.As(err, &timeout) || !timeout.Timeout() || !timeout.Temporary() {
+				t.Errorf("h%d hook=%t got %v", force, viaHook, err)
+			}
+			c.CloseIdleConnections()
+			peer.Close()
+		}
 	}
 }
 

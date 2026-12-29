@@ -42,7 +42,9 @@ upload := req.FileUpload{
 resp, err := client.R().SetFileUpload(upload).Post(uploadURL)
 ```
 
-`GetFileContent` 应在每次调用时返回新的 reader，以支持发送和可能的重试。已知 `FileSize` 且 `ContentType` 可确定时，multipart 可以计算 `Content-Length`；无法确定长度时使用 chunked 传输。
+`GetFileContent` 每次调用都应返回从头开始的新 reader。需要重试时使用这个工厂、`SetFile` 或 `SetFileBytes`。`SetFileReader` 和 `SetMultipartField` 只持有一次性的 reader，开启重试时请求会提前报错。
+
+没有手工指定长度时，只有所有文件的 `FileSize` 均为正、`ContentType` 均已知且未强制分块，才会预计算整个 multipart 的 `Content-Length`。计算包含表单字段、文件头、边界和结束符，无需把文件装进内存。零长度、未知大小或总长溢出均按未知长度发送。
 
 ## 表单字段和多个文件
 
@@ -67,7 +69,7 @@ resp, err := client.R().
 	Post(uploadURL)
 ```
 
-`SetUploadCallback` 使用默认最小间隔；`SetUploadCallbackWithInterval` 可调整。启用上传回调会强制 chunked encoding，因此目标服务必须接受 chunked。回调应轻量、不可长时间阻塞。
+`SetUploadCallback` 默认最小间隔为 200 毫秒，`SetUploadCallbackWithInterval` 可调整。非空回调默认让上传使用未知长度。此时 HTTP/1.1 服务端需要支持 chunked，HTTP/2 和 HTTP/3 使用各自的数据帧。回调应尽快返回。
 
 ## 下载到文件或 Writer
 
@@ -91,7 +93,7 @@ var output bytes.Buffer
 resp, err := client.R().SetOutput(&output).Get(downloadURL)
 ```
 
-下载进度使用 `SetDownloadCallback` / `SetDownloadCallbackWithInterval`。输出到文件/writer 时避免再把完整 body 作为普通响应结果使用。
+下载进度使用 `SetDownloadCallback` 或 `SetDownloadCallbackWithInterval`。保存时响应体直接复制到目标。普通请求的 `SetOutput` 会关闭实现了 `io.Closer` 的输出。复制和关闭都失败时返回复制错误。单独的关闭错误也会返回。
 
 ## 手工流式读取
 
@@ -119,6 +121,8 @@ err := client.NewParallelDownload(downloadURL).
 	Do(ctx)
 ```
 
-服务端需要支持 `Range`，且 HEAD 能提供可靠 `Content-Length`。并发数并非越高越好，应考虑服务端限流、磁盘吞吐和连接预算。
+服务端的 HEAD 需要返回成功状态和正的 `Content-Length`。分片请求使用 `Accept-Encoding: identity`，多片时要求 206，单片覆盖完整文件时也接受 200。每片校验实际字节数。如果返回 `Content-Range`，区间必须匹配，总长可为 `*`。HEAD 给出强 ETag 时用它发送 `If-Range`，并拒绝不同的 ETag。服务器省略区间或版本信息时，仅凭字节数无法确认内容和版本。
+
+每次下载独占一个临时文件，`SetTempRootDir` 可选择存放目录。所有分片完成并通过检查后才打开输出，需预留一份完整文件的临时空间。最终写入失败可能留下部分内容。`ParallelDownload.SetOutput` 的 writer 由调用方关闭。
 
 完整本地示例：[upload_download_test.go](examples/upload_download_test.go)。

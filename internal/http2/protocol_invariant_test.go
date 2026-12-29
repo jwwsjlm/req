@@ -1,5 +1,3 @@
-//go:build reqinvariants
-
 package http2
 
 import (
@@ -52,24 +50,33 @@ func TestPoolInvariant(t *testing.T) {
 			}
 		}
 	})
-	// X cases record counterexamples, not required future behavior.
 	t.Run("X8-reservation", func(t *testing.T) {
-		cc := &ClientConn{
-			t:                    &Transport{Options: &transport.Options{}},
-			nextStreamID:         1,
-			reqHeaderMu:          make(chan struct{}, 1),
-			maxConcurrentStreams: 2,
-		}
-		if !cc.ReserveNewRequest() || !cc.ReserveNewRequest() {
-			t.Fatal("expected two reservations")
-		}
-		cc.closed = true
-		req, err := http.NewRequest("GET", "https://example.test/", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := cc.RoundTrip(req); err != errClientConnUnusable || cc.streamsReserved != 0 {
-			t.Fatalf("err %v, reserved %d", err, cc.streamsReserved)
+		for count := 1; count <= 8; count++ {
+			cc := &ClientConn{
+				t:                    &Transport{Options: &transport.Options{}},
+				nextStreamID:         1,
+				reqHeaderMu:          make(chan struct{}, 1),
+				maxConcurrentStreams: uint32(count),
+			}
+			for range count {
+				if !cc.ReserveNewRequest() {
+					t.Fatal("missing reservation")
+				}
+			}
+			cc.closed = true
+			for i := range count {
+				req, err := http.NewRequest("GET", "https://example.test/", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i%2 == 1 {
+					req.Header.Set("Connection", "invalid")
+				}
+				_, err = cc.RoundTrip(req)
+				if err == nil || i%2 == 0 && err != errClientConnUnusable || cc.streamsReserved != count-i-1 {
+					t.Fatalf("count=%d request=%d err=%v reserved=%d", count, i, err, cc.streamsReserved)
+				}
+			}
 		}
 	})
 	t.Run("X9-pipe", func(t *testing.T) {

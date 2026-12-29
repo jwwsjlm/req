@@ -253,14 +253,7 @@ func (c *Client) SetResultStateCheckFunc(fn func(resp *Response) ResultState) *C
 //
 // SetCommonFormDataFromValues 为此 Client 创建的允许携带请求体的 Request 设置默认表单字段，字段来自 url.Values。
 func (c *Client) SetCommonFormDataFromValues(data urlpkg.Values) *Client {
-	if c.FormData == nil {
-		c.FormData = urlpkg.Values{}
-	}
-	for k, v := range data {
-		for _, kv := range v {
-			c.FormData.Add(k, kv)
-		}
-	}
+	c.FormData = appendURLValues(c.FormData, data)
 	return c
 }
 
@@ -450,11 +443,7 @@ func (c *Client) SetCommonQueryParams(params map[string]string) *Client {
 //
 // AddCommonQueryParam 为此 Client 创建的 Request 追加一个默认 URL Query 键值对，不清除同名已有值。
 func (c *Client) AddCommonQueryParam(key, value string) *Client {
-	if c.QueryParams == nil {
-		c.QueryParams = make(urlpkg.Values)
-	}
-	c.QueryParams.Add(key, value)
-	return c
+	return c.AddCommonQueryParams(key, value)
 }
 
 // AddCommonQueryParams adds one or more values of specified URL query parameter
@@ -465,9 +454,7 @@ func (c *Client) AddCommonQueryParams(key string, values ...string) *Client {
 	if c.QueryParams == nil {
 		c.QueryParams = make(urlpkg.Values)
 	}
-	vs := c.QueryParams[key]
-	vs = append(vs, values...)
-	c.QueryParams[key] = vs
+	c.QueryParams[key] = append(c.QueryParams[key], values...)
 	return c
 }
 
@@ -504,10 +491,7 @@ func (c *Client) SetCommonPathParamAny(key string, value any) *Client {
 //
 // SetCommonPathParams 为此 Client 创建的 Request 批量设置默认路径参数；值会进行 URL 路径转义。
 func (c *Client) SetCommonPathParams(pathParams map[string]string) *Client {
-	m := c.pathParams()
-	for k, v := range pathParams {
-		m[k] = v
-	}
+	maps.Copy(c.pathParams(), pathParams)
 	return c
 }
 
@@ -537,10 +521,7 @@ func (c *Client) SetCommonPathRawParamAny(key string, value any) *Client {
 //
 // SetCommonPathRawParams 为此 Client 创建的 Request 批量设置未经 url.PathEscape 处理的默认路径参数。
 func (c *Client) SetCommonPathRawParams(pathParams map[string]string) *Client {
-	m := c.rawPathParams()
-	for k, v := range pathParams {
-		m[k] = v
-	}
+	maps.Copy(c.rawPathParams(), pathParams)
 	return c
 }
 
@@ -566,15 +547,7 @@ func (c *Client) SetCommonQueryString(query string) *Client {
 		c.log.Warnf("failed to parse query string (%s): %v", query, err)
 		return c
 	}
-	if c.QueryParams == nil {
-		c.QueryParams = make(urlpkg.Values)
-	}
-	for p, v := range params {
-		for _, pv := range v {
-			c.QueryParams.Add(p, pv)
-		}
-	}
-	return c
+	return c.SetCommonQueryParamsFromValues(params)
 }
 
 // SetCommonQueryParamsFromValues sets URL query parameters from a url.Values map
@@ -582,14 +555,7 @@ func (c *Client) SetCommonQueryString(query string) *Client {
 //
 // SetCommonQueryParamsFromValues 为此 Client 创建的 Request 从 url.Values 批量设置默认 URL Query 参数。
 func (c *Client) SetCommonQueryParamsFromValues(params urlpkg.Values) *Client {
-	if c.QueryParams == nil {
-		c.QueryParams = make(urlpkg.Values)
-	}
-	for p, v := range params {
-		for _, pv := range v {
-			c.QueryParams.Add(p, pv)
-		}
-	}
+	c.QueryParams = appendURLValues(c.QueryParams, params)
 	return c
 }
 
@@ -1193,6 +1159,9 @@ func (c *Client) closeDumpOutput() {
 	if c.dumpOutputCloser == nil {
 		return
 	}
+	if c.Dump != nil {
+		c.Dump.Flush()
+	}
 	if err := c.dumpOutputCloser.Close(); err != nil {
 		c.log.Warnf("close dump output error: %v", err)
 	}
@@ -1732,12 +1701,8 @@ func (c *Client) Clone() *Client {
 	cc.initCookieJar()
 
 	// clone client middleware
-	if len(cc.roundTripWrappers) > 0 {
-		cc.wrappedRoundTrip = roundTripImpl{&cc}
-		for _, w := range cc.roundTripWrappers {
-			cc.wrappedRoundTrip = w(cc.wrappedRoundTrip)
-		}
-	}
+	cc.wrappedRoundTrip = nil
+	cc.WrapRoundTrip(c.roundTripWrappers...)
 
 	// clone other fields that may need to be cloned
 	cc.PathParams = maps.Clone(c.PathParams)
@@ -1748,6 +1713,11 @@ func (c *Client) Clone() *Client {
 	cc.udBeforeRequest = slices.Clone(c.udBeforeRequest)
 	cc.afterResponse = slices.Clone(c.afterResponse)
 	cc.dumpOptions = c.dumpOptions.Clone()
+	if cc.Dump != nil {
+		if opt, ok := cc.Dump.Options.(dumpOptions); ok {
+			cc.dumpOptions = opt.DumpOptions
+		}
+	}
 	cc.dumpOutputCloser = nil
 	cc.retryOption = c.retryOption.Clone()
 	cc.browserProfile = c.browserProfile
@@ -1870,7 +1840,7 @@ func (c *Client) WrapRoundTrip(wrappers ...RoundTripWrapper) *Client {
 		return c
 	}
 	if c.wrappedRoundTrip == nil {
-		c.roundTripWrappers = wrappers
+		c.roundTripWrappers = slices.Clone(wrappers)
 		c.wrappedRoundTrip = roundTripImpl{c}
 	} else {
 		c.roundTripWrappers = append(c.roundTripWrappers, wrappers...)
@@ -1913,7 +1883,7 @@ func (c *Client) roundTrip(r *Request) (resp *Response, err error) {
 
 	// setup header
 	contentLength := int64(len(r.Body))
-	if r.contentLengthSet {
+	if r.contentLengthSet || r.isMultiPart && r.GetBody != nil {
 		contentLength = r.contentLength
 	}
 
@@ -1925,7 +1895,7 @@ func (c *Client) roundTrip(r *Request) (resp *Response, err error) {
 		}
 	}
 	getBody := r.GetBody
-	if r.unReplayableBody != nil {
+	if r.hasUnreplayableBody() {
 		getBody = nil
 	}
 	req := &http.Request{
@@ -2003,9 +1973,7 @@ func applyMaxResponseSize(r *Request, resp *Response) error {
 		return nil
 	}
 
-	// HEAD keeps Content-Length from the resource header but has no body
-	// (see transfer.go). Do not treat that advertised length as a body limit
-	// violation — ParallelDownload relies on Head() + ContentLength for sizing.
+	// HEAD reports the resource length for ParallelDownload but transfers no body.
 	if r.Method != http.MethodHead {
 		// Known Content-Length over the limit: reject without reading the body so
 		// bandwidth and memory are not wasted. Early close may prevent keep-alive reuse.

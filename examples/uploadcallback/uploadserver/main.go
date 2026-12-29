@@ -1,17 +1,22 @@
 package main
 
 import (
-	"github.com/gin-gonic/gin"
 	"io"
 	"net/http"
+
+	"github.com/gin-gonic/gin"
 )
+
+func upload(c *gin.Context) {
+	if _, err := io.Copy(io.Discard, c.Request.Body); err != nil {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	c.String(http.StatusOK, "ok")
+}
 
 func main() {
 	router := gin.Default()
-	router.POST("/upload", func(c *gin.Context) {
-		body := c.Request.Body
-		io.Copy(io.Discard, body)
-		c.String(http.StatusOK, "ok")
-	})
+	router.POST("/upload", upload)
 	router.Run(":8888")
 }

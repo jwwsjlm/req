@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/jwwsjlm/req/v3/internal/transport"
 	"github.com/quic-go/quic-go"
@@ -29,17 +27,12 @@ var errGoAway = errors.New("connection in graceful shutdown")
 // invalidStreamID is a stream ID that is invalid. The first valid stream ID in QUIC is 0.
 const invalidStreamID = quic.StreamID(-1)
 
-// Conn is an HTTP/3 connection.
-// It has all methods from the quic.Conn expect for AcceptStream, AcceptUniStream,
-// SendDatagram and ReceiveDatagram.
+// Conn tracks streams and settings for one HTTP/3 client connection.
 type Conn struct {
-	conn *quic.Conn
+	*quic.Conn
 	*transport.Options
 
-	ctx context.Context
-
-	isServer bool
-	logger   *slog.Logger
+	logger *slog.Logger
 
 	enableDatagrams bool
 
@@ -47,14 +40,12 @@ type Conn struct {
 
 	streamMx     sync.Mutex
 	streams      map[quic.StreamID]*stateTrackingStream
-	lastStreamID quic.StreamID
+	nextStreamID quic.StreamID
 	maxStreamID  quic.StreamID
+	draining     bool
 
 	settings         *Settings
 	receivedSettings chan struct{}
-
-	idleTimeout time.Duration
-	idleTimer   *time.Timer
 
 	qlogger qlogwriter.Recorder
 
@@ -64,86 +55,27 @@ type Conn struct {
 	rcvdQPACKDecoderStr atomic.Bool
 }
 
-func newConnection(
-	ctx context.Context,
-	quicConn *quic.Conn,
-	enableDatagrams bool,
-	isServer bool,
-	logger *slog.Logger,
-	idleTimeout time.Duration,
-	options *transport.Options,
-) *Conn {
-	c := &Conn{
-		ctx:              ctx,
-		conn:             quicConn,
-		Options:          options,
-		isServer:         isServer,
-		logger:           logger,
-		idleTimeout:      idleTimeout,
-		enableDatagrams:  enableDatagrams,
+func newConnection(quicConn *quic.Conn, client *ClientConn) *Conn {
+	return &Conn{
+		Conn:             quicConn,
+		Options:          client.Options,
+		logger:           client.logger,
+		enableDatagrams:  client.settings.Datagram,
 		decoder:          qpack.NewDecoder(),
 		receivedSettings: make(chan struct{}),
 		streams:          make(map[quic.StreamID]*stateTrackingStream),
-		maxStreamID:      InvalidStreamID,
-		lastStreamID:     InvalidStreamID,
-		qlogger:          newQlogRecorder(ctx, quicConn.QlogTrace()),
+		maxStreamID:      invalidStreamID,
+		qlogger:          newQlogRecorder(quicConn.Context(), quicConn.QlogTrace()),
 	}
-	if idleTimeout > 0 {
-		c.idleTimer = time.AfterFunc(idleTimeout, c.onIdleTimer)
-	}
-	return c
-}
-
-func (c *Conn) OpenStream() (*quic.Stream, error) {
-	return c.conn.OpenStream()
-}
-
-func (c *Conn) OpenStreamSync(ctx context.Context) (*quic.Stream, error) {
-	return c.conn.OpenStreamSync(ctx)
-}
-
-func (c *Conn) OpenUniStream() (*quic.SendStream, error) {
-	return c.conn.OpenUniStream()
-}
-
-func (c *Conn) OpenUniStreamSync(ctx context.Context) (*quic.SendStream, error) {
-	return c.conn.OpenUniStreamSync(ctx)
-}
-
-func (c *Conn) LocalAddr() net.Addr {
-	return c.conn.LocalAddr()
-}
-
-func (c *Conn) RemoteAddr() net.Addr {
-	return c.conn.RemoteAddr()
-}
-
-func (c *Conn) HandshakeComplete() <-chan struct{} {
-	return c.conn.HandshakeComplete()
-}
-
-func (c *Conn) ConnectionState() quic.ConnectionState {
-	return c.conn.ConnectionState()
-}
-
-func (c *Conn) onIdleTimer() {
-	c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
 }
 
 func (c *Conn) clearStream(id quic.StreamID) {
 	c.streamMx.Lock()
-	defer c.streamMx.Unlock()
-
 	delete(c.streams, id)
-	if c.idleTimeout > 0 && len(c.streams) == 0 {
-		c.idleTimer.Reset(c.idleTimeout)
-	}
-	// The server is performing a graceful shutdown.
-	// If no more streams are remaining, close the connection.
-	if c.maxStreamID != invalidStreamID {
-		if len(c.streams) == 0 {
-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
-		}
+	closeConn := (c.draining || c.maxStreamID != invalidStreamID) && len(c.streams) == 0
+	c.streamMx.Unlock()
+	if closeConn {
+		c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
 	}
 }
 
@@ -151,21 +83,12 @@ func (c *Conn) openRequestStream(
 	ctx context.Context,
 	requestWriter *requestWriter,
 	reqDone chan<- struct{},
-	disableCompression bool,
 	maxHeaderBytes int,
 ) (*RequestStream, error) {
 	c.streamMx.Lock()
-	maxStreamID := c.maxStreamID
-	var nextStreamID quic.StreamID
-	if c.lastStreamID == invalidStreamID {
-		nextStreamID = 0
-	} else {
-		nextStreamID = c.lastStreamID + 4
-	}
+	reject := c.draining || c.maxStreamID != invalidStreamID && c.nextStreamID >= c.maxStreamID
 	c.streamMx.Unlock()
-	// Streams with stream ID equal to or greater than the stream ID carried in the GOAWAY frame
-	// will be rejected, see section 5.2 of RFC 9114.
-	if maxStreamID != invalidStreamID && nextStreamID >= maxStreamID {
+	if reject {
 		return nil, errGoAway
 	}
 
@@ -173,10 +96,18 @@ func (c *Conn) openRequestStream(
 	if err != nil {
 		return nil, err
 	}
-	hstr := newStateTrackingStream(str, c, func(b []byte) error { return c.sendDatagram(str.StreamID(), b) })
+	id := str.StreamID()
 	c.streamMx.Lock()
-	c.streams[str.StreamID()] = hstr
-	c.lastStreamID = str.StreamID()
+	// Allocation can block across GOAWAY or finish out of order.
+	c.nextStreamID = max(c.nextStreamID, id+4)
+	if c.draining || c.maxStreamID != invalidStreamID && id >= c.maxStreamID {
+		c.streamMx.Unlock()
+		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		return nil, errGoAway
+	}
+	hstr := newStateTrackingStream(str, c, func(b []byte) error { return c.sendDatagram(id, b) })
+	c.streams[id] = hstr
 	c.streamMx.Unlock()
 	rsp := &http.Response{}
 	trace := httptrace.ContextClientTrace(ctx)
@@ -194,7 +125,6 @@ func (c *Conn) openRequestStream(
 		requestWriter,
 		reqDone,
 		c.decoder,
-		disableCompression,
 		maxHeaderBytes,
 		rsp,
 	), nil
@@ -202,7 +132,7 @@ func (c *Conn) openRequestStream(
 
 func (c *Conn) decodeTrailers(r io.Reader, streamID quic.StreamID, hf *headersFrame, maxHeaderBytes int) (http.Header, error) {
 	if hf.Length > uint64(maxHeaderBytes) {
-		maybeQlogInvalidHeadersFrame(c.qlogger, streamID, hf.Length)
+		qlogParsedHeadersFrame(c.qlogger, streamID, hf, nil)
 		return nil, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, maxHeaderBytes)
 	}
 
@@ -211,26 +141,17 @@ func (c *Conn) decodeTrailers(r io.Reader, streamID quic.StreamID, hf *headersFr
 		return nil, err
 	}
 	decodeFn := c.decoder.Decode(b)
-	var fields []qpack.HeaderField
+	var fields []qlog.HeaderField
 	if c.qlogger != nil {
-		fields = make([]qpack.HeaderField, 0, 16)
+		fields = make([]qlog.HeaderField, 0, 16)
 	}
-	trailers, err := parseTrailers(decodeFn, &fields)
-	if err != nil {
-		maybeQlogInvalidHeadersFrame(c.qlogger, streamID, hf.Length)
+	trailers := make(http.Header)
+	if err := decodeFields(trailers, nil, decodeFn, maxHeaderBytes, &fields, nil); err != nil {
+		qlogParsedHeadersFrame(c.qlogger, streamID, hf, nil)
 		return nil, err
 	}
-	if c.qlogger != nil {
-		qlogParsedHeadersFrame(c.qlogger, streamID, hf, fields)
-	}
+	qlogParsedHeadersFrame(c.qlogger, streamID, hf, fields)
 	return trailers, nil
-}
-
-func (c *Conn) CloseWithError(code quic.ApplicationErrorCode, msg string) error {
-	if c.idleTimer != nil {
-		c.idleTimer.Stop()
-	}
-	return c.conn.CloseWithError(code, msg)
 }
 
 func (c *Conn) handleUnidirectionalStream(str *quic.ReceiveStream) {
@@ -257,13 +178,8 @@ func (c *Conn) handleUnidirectionalStream(str *quic.ReceiveStream) {
 		// Our QPACK implementation doesn't use the dynamic table yet.
 		return
 	case streamTypePushStream:
-		if c.isServer {
-			// only the server can push
-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "")
-		} else {
-			// we never increased the Push ID, so we don't expect any push streams
-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
-		}
+		// This client never increases the Push ID.
+		c.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
 		return
 	default:
 		str.CancelRead(quic.StreamErrorCode(ErrCodeStreamCreationError))
@@ -271,84 +187,60 @@ func (c *Conn) handleUnidirectionalStream(str *quic.ReceiveStream) {
 	}
 	// Only a single control stream is allowed.
 	if isFirstControlStr := c.rcvdControlStr.CompareAndSwap(false, true); !isFirstControlStr {
-		c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate control stream")
+		c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate control stream")
 		return
 	}
-	c.handleControlStream(str)
+	c.handleControlStream(frameParser{closeConn: c.CloseWithError, r: str, streamID: str.StreamID()})
 }
 
-func (c *Conn) handleControlStream(str *quic.ReceiveStream) {
-	fp := &frameParser{closeConn: c.conn.CloseWithError, r: str, streamID: str.StreamID()}
-	f, err := fp.ParseNext(c.qlogger)
-	if err != nil {
-		var serr *quic.StreamError
-		if err == io.EOF || errors.As(err, &serr) {
-			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeClosedCriticalStream), "")
-			return
-		}
-		c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "")
-		return
-	}
-	sf, ok := f.(*settingsFrame)
-	if !ok {
-		c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeMissingSettings), "")
-		return
-	}
-	c.settings = &Settings{
-		EnableDatagrams:       sf.Datagram,
-		EnableExtendedConnect: sf.ExtendedConnect,
-		Other:                 sf.Other,
-	}
-	close(c.receivedSettings)
-	if sf.Datagram {
-		// If datagram support was enabled on our side as well as on the server side,
-		// we can expect it to have been negotiated both on the transport and on the HTTP/3 layer.
-		// Note: ConnectionState() will block until the handshake is complete (relevant when using 0-RTT).
-		if c.enableDatagrams && !c.ConnectionState().SupportsDatagrams.Remote {
-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeSettingsError), "missing QUIC Datagram support")
-			return
-		}
-		go func() {
-			if err := c.receiveDatagrams(); err != nil {
-				if c.logger != nil {
-					c.logger.Debug("receiving datagrams failed", "error", err)
-				}
-			}
-		}()
-	}
-
-	// we don't support server push, hence we don't expect any GOAWAY frames from the client
-	if c.isServer {
-		return
-	}
-
+func (c *Conn) handleControlStream(fp frameParser) {
 	for {
 		f, err := fp.ParseNext(c.qlogger)
 		if err != nil {
+			if errors.Is(err, errReservedFrame) {
+				return // ParseNext already closed the connection.
+			}
 			var serr *quic.StreamError
 			if err == io.EOF || errors.As(err, &serr) {
-				c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeClosedCriticalStream), "")
+				fp.closeConn(quic.ApplicationErrorCode(ErrCodeClosedCriticalStream), "")
 				return
 			}
-			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "")
+			fp.closeConn(quic.ApplicationErrorCode(ErrCodeFrameError), "")
 			return
 		}
-		// GOAWAY is the only frame allowed at this point:
-		// * unexpected frames are ignored by the frame parser
-		// * we don't support any extension that might add support for more frames
+		if c.settings == nil {
+			sf, ok := f.(*settingsFrame)
+			if !ok {
+				fp.closeConn(quic.ApplicationErrorCode(ErrCodeMissingSettings), "")
+				return
+			}
+			c.settings = &Settings{EnableDatagrams: sf.Datagram, EnableExtendedConnect: sf.ExtendedConnect, Other: sf.Other}
+			close(c.receivedSettings)
+			if !sf.Datagram {
+				continue
+			}
+			// ConnectionState may wait for the handshake during 0-RTT.
+			if c.enableDatagrams && !c.ConnectionState().SupportsDatagrams.Remote {
+				fp.closeConn(quic.ApplicationErrorCode(ErrCodeSettingsError), "missing QUIC Datagram support")
+				return
+			}
+			go func() {
+				err := c.receiveDatagrams()
+				if c.logger != nil {
+					c.logger.Debug("receiving datagrams failed", "error", err)
+				}
+			}()
+			continue
+		}
 		goaway, ok := f.(*goAwayFrame)
 		if !ok {
-			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
-			return
-		}
-		if goaway.StreamID%4 != 0 { // client-initiated, bidirectional streams
-			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
+			fp.closeConn(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 			return
 		}
 		c.streamMx.Lock()
-		if c.maxStreamID != invalidStreamID && goaway.StreamID > c.maxStreamID {
+		if goaway.StreamID%4 != 0 || c.maxStreamID != invalidStreamID && goaway.StreamID > c.maxStreamID {
 			c.streamMx.Unlock()
-			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
+			fp.closeConn(quic.ApplicationErrorCode(ErrCodeIDError), "")
 			return
 		}
 		c.maxStreamID = goaway.StreamID
@@ -357,7 +249,7 @@ func (c *Conn) handleControlStream(str *quic.ReceiveStream) {
 
 		// immediately close the connection if there are currently no active requests
 		if !hasActiveStreams {
-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+			fp.closeConn(quic.ApplicationErrorCode(ErrCodeNoError), "")
 			return
 		}
 	}
@@ -378,12 +270,12 @@ func (c *Conn) sendDatagram(streamID quic.StreamID, b []byte) error {
 			},
 		})
 	}
-	return c.conn.SendDatagram(data)
+	return c.SendDatagram(data)
 }
 
 func (c *Conn) receiveDatagrams() error {
 	for {
-		b, err := c.conn.ReceiveDatagram(context.Background())
+		b, err := c.ReceiveDatagram(context.Background())
 		if err != nil {
 			return err
 		}
@@ -403,7 +295,7 @@ func (c *Conn) receiveDatagrams() error {
 		}
 		if quarterStreamID > maxQuarterStreamID {
 			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeDatagramError), "")
-			return fmt.Errorf("invalid quarter stream id: %w", err)
+			return fmt.Errorf("invalid quarter stream id: %d", quarterStreamID)
 		}
 		streamID := quic.StreamID(4 * quarterStreamID)
 		c.streamMx.Lock()
@@ -423,6 +315,3 @@ func (c *Conn) ReceivedSettings() <-chan struct{} { return c.receivedSettings }
 // Settings returns the settings received on this connection.
 // It is only valid to call this function after the channel returned by ReceivedSettings was closed.
 func (c *Conn) Settings() *Settings { return c.settings }
-
-// Context returns the context of the underlying QUIC connection.
-func (c *Conn) Context() context.Context { return c.ctx }

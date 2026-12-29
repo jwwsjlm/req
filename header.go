@@ -3,31 +3,13 @@ package req
 import (
 	"net/http"
 	"net/textproto"
-	"sort"
+	"slices"
 	"strings"
-	"sync"
 
 	"golang.org/x/net/http/httpguts"
-
-	"github.com/jwwsjlm/req/v3/internal/header"
 )
 
 var headerNewlineToSpace = strings.NewReplacer("\n", " ", "\r", " ")
-
-// A headerSorter implements sort.Interface by sorting a []keyValues
-// by key. It's used as a pointer, so it can fit in a sort.Interface
-// interface value without allocation.
-type headerSorter struct {
-	kvs []header.KeyValues
-}
-
-func (s *headerSorter) Len() int           { return len(s.kvs) }
-func (s *headerSorter) Swap(i, j int)      { s.kvs[i], s.kvs[j] = s.kvs[j], s.kvs[i] }
-func (s *headerSorter) Less(i, j int) bool { return s.kvs[i].Key < s.kvs[j].Key }
-
-var headerSorterPool = sync.Pool{
-	New: func() any { return new(headerSorter) },
-}
 
 // get is like Get, but key must already be in CanonicalHeaderKey form.
 func headerGet(h http.Header, key string) string {
@@ -44,67 +26,32 @@ func headerHas(h http.Header, key string) bool {
 	return ok
 }
 
-// sortedKeyValues returns h's keys sorted in the returned kvs
-// slice. The headerSorter used to sort is also returned, for possible
-// return to headerSorterCache.
-func headerSortedKeyValues(h http.Header, exclude map[string]bool) (kvs []header.KeyValues, hs *headerSorter) {
-	hs = headerSorterPool.Get().(*headerSorter)
-	if cap(hs.kvs) < len(h) {
-		hs.kvs = make([]header.KeyValues, 0, len(h))
-	}
-	kvs = hs.kvs[:0]
-	for k, vv := range h {
-		if !exclude[k] {
-			kvs = append(kvs, header.KeyValues{Key: k, Values: vv})
+// Tracing and custom order need the normalized values before writing them.
+func headerWriteSubset(h http.Header, exclude map[string]bool, writeHeader func(string, ...string) error, ordered bool) error {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		if !exclude[k] && httpguts.ValidHeaderFieldName(k) {
+			keys = append(keys, k)
 		}
 	}
-	hs.kvs = kvs
-	sort.Sort(hs)
-	return kvs, hs
-}
-
-func headerWrite(h http.Header, writeHeader func(key string, values ...string) error, sort bool) error {
-	return headerWriteSubset(h, nil, writeHeader, sort)
-}
-
-func headerWriteSubset(h http.Header, exclude map[string]bool, writeHeader func(key string, values ...string) error, sort bool) error {
-	var kvs []header.KeyValues
-	var hs *headerSorter
-	if sort {
-		kvs = make([]header.KeyValues, 0, len(h))
-		for k, v := range h {
-			if !exclude[k] {
-				kvs = append(kvs, header.KeyValues{Key: k, Values: v})
-			}
-		}
-	} else {
-		kvs, hs = headerSortedKeyValues(h, exclude)
+	if !ordered {
+		slices.Sort(keys)
 	}
-	for _, kv := range kvs {
-		if !httpguts.ValidHeaderFieldName(kv.Key) {
-			// This could be an error. In the common case of
-			// writing response headers, however, we have no good
-			// way to provide the error back to the server
-			// handler, so just drop invalid headers instead.
-			continue
-		}
-		for i, v := range kv.Values {
-			vv := headerNewlineToSpace.Replace(v)
-			vv = textproto.TrimString(vv)
-			if vv != v {
-				kv.Values[i] = vv
+	for _, k := range keys {
+		values := h[k]
+		copied := false
+		for i, v := range values {
+			if clean := textproto.TrimString(headerNewlineToSpace.Replace(v)); clean != v {
+				if !copied {
+					values = slices.Clone(values)
+					copied = true
+				}
+				values[i] = clean
 			}
 		}
-		err := writeHeader(kv.Key, kv.Values...)
-		if err != nil {
-			if hs != nil {
-				headerSorterPool.Put(hs)
-			}
+		if err := writeHeader(k, values...); err != nil {
 			return err
 		}
-	}
-	if hs != nil {
-		headerSorterPool.Put(hs)
 	}
 	return nil
 }

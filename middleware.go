@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,34 +34,31 @@ type (
 func createMultipartHeader(file *FileUpload, contentType string) textproto.MIMEHeader {
 	hdr := make(textproto.MIMEHeader)
 
-	contentDispositionValue := "form-data"
-	cd := new(ContentDisposition)
+	var cd strings.Builder
+	cd.WriteString("form-data")
+	add := func(key, value string) {
+		cd.WriteString("; ")
+		cd.WriteString(key)
+		cd.WriteByte('=')
+		cd.WriteString(strconv.Quote(value))
+	}
 	if file.ParamName != "" {
-		cd.Add("name", file.ParamName)
+		add("name", file.ParamName)
 	}
 	if file.FileName != "" {
-		cd.Add("filename", file.FileName)
+		add("filename", file.FileName)
 	}
 	if file.ExtraContentDisposition != nil {
 		for _, kv := range file.ExtraContentDisposition.kv {
-			cd.Add(kv.Key, kv.Value)
+			add(kv.Key, kv.Value)
 		}
 	}
-	if c := cd.string(); c != "" {
-		contentDispositionValue += c
-	}
-	hdr.Set("Content-Disposition", contentDispositionValue)
+	hdr.Set("Content-Disposition", cd.String())
 
 	if !util.IsStringEmpty(contentType) {
 		hdr.Set(header.ContentType, contentType)
 	}
 	return hdr
-}
-
-func closeq(v any) {
-	if c, ok := v.(io.Closer); ok {
-		c.Close()
-	}
 }
 
 func writeMultipartFormFile(w *multipart.Writer, file *FileUpload, r *Request) error {
@@ -91,7 +90,7 @@ func writeMultipartFormFile(w *multipart.Writer, file *FileUpload, r *Request) e
 
 	ct := file.ContentType
 	if ct == "" {
-		ct = http.DetectContentType(cbuf)
+		ct = http.DetectContentType(cbuf[:size])
 	}
 	pw, err := w.CreatePart(createMultipartHeader(file, ct))
 	if err != nil {
@@ -132,27 +131,8 @@ func writeMultiPart(r *Request, w *multipart.Writer) (err error) {
 			err = closeErr
 		}
 	}()
-	if len(r.FormData) > 0 {
-		for k, vs := range r.FormData {
-			for _, v := range vs {
-				if err = w.WriteField(k, v); err != nil {
-					return err
-				}
-			}
-		}
-	} else if len(r.OrderedFormData) > 0 {
-		if len(r.OrderedFormData)%2 != 0 {
-			r.error = errBadOrderedFormData
-			return errBadOrderedFormData
-		}
-		maxIndex := len(r.OrderedFormData) - 2
-		for i := 0; i <= maxIndex; i += 2 {
-			key := r.OrderedFormData[i]
-			value := r.OrderedFormData[i+1]
-			if err = w.WriteField(key, value); err != nil {
-				return err
-			}
-		}
+	if err = writeMultipartFields(r, w); err != nil {
+		return err
 	}
 	for _, file := range r.uploadFiles {
 		if err = writeMultipartFormFile(w, file, r); err != nil {
@@ -171,43 +151,23 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func multipartContentLength(r *Request, boundary string) (int64, bool, error) {
-	cw := new(countingWriter)
-	w := multipart.NewWriter(cw)
-	if err := w.SetBoundary(boundary); err != nil {
-		return 0, false, err
-	}
+func writeMultipartFields(r *Request, w *multipart.Writer) error {
 	if len(r.FormData) > 0 {
 		for k, vs := range r.FormData {
 			for _, v := range vs {
 				if err := w.WriteField(k, v); err != nil {
-					return 0, false, err
+					return err
 				}
 			}
 		}
-	} else if len(r.OrderedFormData) > 0 {
-		if len(r.OrderedFormData)%2 != 0 {
-			return 0, false, errBadOrderedFormData
-		}
+	} else {
 		for i := 0; i < len(r.OrderedFormData); i += 2 {
 			if err := w.WriteField(r.OrderedFormData[i], r.OrderedFormData[i+1]); err != nil {
-				return 0, false, err
+				return err
 			}
 		}
 	}
-	for _, file := range r.uploadFiles {
-		if file.FileSize <= 0 || file.ContentType == "" {
-			return 0, false, nil
-		}
-		if _, err := w.CreatePart(createMultipartHeader(file, file.ContentType)); err != nil {
-			return 0, false, err
-		}
-		cw.n += file.FileSize
-	}
-	if err := w.Close(); err != nil {
-		return 0, false, err
-	}
-	return cw.n, true, nil
+	return nil
 }
 
 func multipartBody(r *Request, boundary string) io.ReadCloser {
@@ -224,12 +184,16 @@ func multipartBody(r *Request, boundary string) io.ReadCloser {
 }
 
 func handleMultiPart(c *Client, r *Request) (err error) {
+	if len(r.FormData) == 0 && len(r.OrderedFormData)%2 != 0 {
+		return errBadOrderedFormData
+	}
 	var b string
 	if c.multipartBoundaryFunc != nil {
 		b = c.multipartBoundaryFunc()
 	}
 
-	w := multipart.NewWriter(io.Discard)
+	var cw countingWriter
+	w := multipart.NewWriter(&cw)
 	if len(b) > 0 {
 		if err = w.SetBoundary(b); err != nil {
 			return err
@@ -241,20 +205,33 @@ func handleMultiPart(c *Client, r *Request) (err error) {
 	r.GetBody = func() (io.ReadCloser, error) {
 		return multipartBody(r, boundary), nil
 	}
-	if !r.contentLengthSet {
-		r.contentLength = -1
-		if !r.forceChunkedEncoding {
-			var known bool
-			r.contentLength, known, err = multipartContentLength(r, boundary)
-			if err != nil {
-				return err
-			}
-			if !known {
-				r.contentLength = -1
-			}
-		}
+	if r.contentLengthSet {
+		return nil
 	}
-	return
+	r.contentLength = -1
+	if r.forceChunkedEncoding {
+		return nil
+	}
+	if err := writeMultipartFields(r, w); err != nil {
+		return err
+	}
+	var payload int64
+	for _, file := range r.uploadFiles {
+		if file.FileSize <= 0 || file.FileSize > maxInt64-payload || file.ContentType == "" {
+			return nil
+		}
+		if _, err := w.CreatePart(createMultipartHeader(file, file.ContentType)); err != nil {
+			return err
+		}
+		payload += file.FileSize
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if cw.n <= maxInt64-payload {
+		r.contentLength = payload + cw.n
+	}
+	return nil
 }
 
 func handleFormData(r *Request) {
@@ -264,15 +241,13 @@ func handleFormData(r *Request) {
 
 var errBadOrderedFormData = errors.New("bad ordered form data, the number of key-value pairs should be an even number")
 
-func handleOrderedFormData(r *Request) {
-	r.SetContentType(header.FormContentType)
+func handleOrderedFormData(r *Request) error {
 	if len(r.OrderedFormData)%2 != 0 {
-		r.error = errBadOrderedFormData
-		return
+		return errBadOrderedFormData
 	}
-	maxIndex := len(r.OrderedFormData) - 2
+	r.SetContentType(header.FormContentType)
 	var buf strings.Builder
-	for i := 0; i <= maxIndex; i += 2 {
+	for i := 0; i < len(r.OrderedFormData); i += 2 {
 		key := r.OrderedFormData[i]
 		value := r.OrderedFormData[i+1]
 		if buf.Len() > 0 {
@@ -283,37 +258,26 @@ func handleOrderedFormData(r *Request) {
 		buf.WriteString(url.QueryEscape(value))
 	}
 	r.SetBodyString(buf.String())
+	return nil
 }
 
 func handleMarshalBody(c *Client, r *Request) error {
-	ct := ""
-	if r.Headers != nil {
-		ct = r.Headers.Get(header.ContentType)
-	}
+	ct := r.Headers.Get(header.ContentType)
 	if ct == "" {
 		ct = c.Headers.Get(header.ContentType)
 	}
-	if ct != "" {
-		if util.IsXMLType(ct) {
-			body, err := c.xmlMarshal(r.marshalBody)
-			if err != nil {
-				return err
-			}
-			r.SetBodyBytes(body)
-		} else {
-			body, err := c.jsonMarshal(r.marshalBody)
-			if err != nil {
-				return err
-			}
-			r.SetBodyBytes(body)
-		}
-		return nil
+	marshal := c.jsonMarshal
+	if util.IsXMLType(ct) {
+		marshal = c.xmlMarshal
 	}
-	body, err := c.jsonMarshal(r.marshalBody)
+	body, err := marshal(r.marshalBody)
 	if err != nil {
 		return err
 	}
-	r.SetBodyJsonBytes(body)
+	if ct == "" {
+		r.SetContentType(header.JsonContentType)
+	}
+	r.setBodyBytes(body) // Retain the source so retry hooks can change it.
 	return nil
 }
 
@@ -330,16 +294,16 @@ func parseRequestBody(c *Client, r *Request) (err error) {
 	}
 
 	// handle form data
-	if len(c.FormData) > 0 {
+	if len(c.FormData) > 0 && !r.commonFormAdded {
 		r.SetFormDataFromValues(c.FormData)
+		r.commonFormAdded = true
 	}
 
 	if len(r.FormData) > 0 {
 		handleFormData(r)
 		return
 	} else if len(r.OrderedFormData) > 0 {
-		handleOrderedFormData(r)
-		return
+		return handleOrderedFormData(r)
 	}
 
 	// handle marshal body
@@ -365,24 +329,6 @@ func parseRequestBody(c *Client, r *Request) (err error) {
 	return
 }
 
-func unmarshalBody(c *Client, r *Response, v any) (err error) {
-	body, err := r.ToBytes() // in case req.SetSuccessResult or req.SetErrorResult with client.DisableAutoReadResponse(true)
-	if err != nil {
-		return
-	}
-	ct := r.GetContentType()
-	if util.IsJSONType(ct) {
-		return c.jsonUnmarshal(body, v)
-	} else if util.IsXMLType(ct) {
-		return c.xmlUnmarshal(body, v)
-	} else {
-		if c.DebugLog {
-			c.log.Debugf("cannot determine the unmarshal function with %q Content-Type, default to json", ct)
-		}
-		return c.jsonUnmarshal(body, v)
-	}
-}
-
 func defaultResultStateChecker(resp *Response) ResultState {
 	if code := resp.StatusCode; code > 199 && code < 300 {
 		return SuccessState
@@ -393,37 +339,40 @@ func defaultResultStateChecker(resp *Response) ResultState {
 	}
 }
 
-func parseResponseBody(c *Client, r *Response) (err error) {
-	if r.Response == nil {
-		return
+func parseResponseBody(c *Client, r *Response) error {
+	state := r.ResultState()
+	if r.Response == nil || r.StatusCode == http.StatusNoContent {
+		return nil
 	}
-	req := r.Request
-	switch r.ResultState() {
+	var target any
+	switch state {
 	case SuccessState:
-		if req.Result != nil && r.StatusCode != http.StatusNoContent {
-			err = unmarshalBody(c, r, r.Request.Result)
-			if err == nil {
-				r.result = r.Request.Result
-			}
-		}
+		target = r.Request.Result
 	case ErrorState:
-		if r.StatusCode == http.StatusNoContent {
-			return
-		}
-		if req.Error != nil {
-			err = unmarshalBody(c, r, req.Error)
-			if err == nil {
-				r.error = req.Error
-			}
-		} else if c.commonErrorType != nil {
-			e := reflect.New(c.commonErrorType).Interface()
-			err = unmarshalBody(c, r, e)
-			if err == nil {
-				r.error = e
-			}
+		target = r.Request.Error
+		if target == nil && c.commonErrorType != nil {
+			target = reflect.New(c.commonErrorType).Interface()
 		}
 	}
-	return
+	if target == nil {
+		return nil
+	}
+	// A lazy body transformer may change Content-Type before automatic decoding.
+	body, err := r.ToBytes()
+	if err != nil {
+		return err
+	}
+	ct := r.GetContentType()
+	isJSON := util.IsJSONType(ct)
+	asXML := !isJSON && util.IsXMLType(ct)
+	if c.DebugLog && !isJSON && !asXML {
+		c.log.Debugf("cannot determine the unmarshal function with %q Content-Type, default to json", ct)
+	}
+	if err := c.decodeBody(body, target, asXML); err != nil {
+		return err
+	}
+	r.result, r.errorResult = target, state == ErrorState
+	return nil
 }
 
 type callbackWriter struct {
@@ -494,13 +443,21 @@ func handleDownload(c *Client, r *Response) (err error) {
 	}
 	var body io.ReadCloser
 
-	if r.body != nil { // already read
+	if r.bodyRead {
 		body = io.NopCloser(bytes.NewReader(r.body))
 	} else {
 		body = r.Body
 	}
 
 	var output io.Writer
+	defer func() {
+		body.Close()
+		if closer, ok := output.(io.Closer); ok {
+			if e := closer.Close(); err == nil {
+				err = e
+			}
+		}
+	}()
 	if r.Request.outputFile != "" {
 		file := r.Request.outputFile
 		if c.outputDirectory != "" && !filepath.IsAbs(file) {
@@ -518,41 +475,51 @@ func handleDownload(c *Client, r *Response) (err error) {
 			return
 		}
 	} else {
-		output = r.Request.output // must not nil
+		output = r.Request.output
+		if output == nil {
+			return errors.New("req: missing download destination")
+		}
 	}
-
-	defer func() {
-		body.Close()
-		closeq(output)
-	}()
 
 	_, err = io.Copy(output, body)
 	r.setReceivedAt()
 	return
 }
 
+func replacePathParams(s string, raw, escaped map[string]string) string {
+	if len(raw)+len(escaped) == 0 {
+		return s
+	}
+	for k, v := range raw {
+		s = strings.ReplaceAll(s, "{"+k+"}", v)
+	}
+	// A single brace pair identifies one key. Keep literal replacement for keys containing braces.
+	prefix, rest, _ := strings.Cut(s, "{")
+	key, suffix, found := strings.Cut(rest, "}")
+	if !found || len(escaped) == 0 {
+		return s
+	}
+	if !strings.Contains(rest, "{") && !strings.Contains(suffix, "}") {
+		if v, ok := escaped[key]; ok {
+			return prefix + url.PathEscape(v) + suffix
+		}
+		return s
+	}
+	for k, v := range escaped {
+		token := "{" + k + "}"
+		if strings.Contains(s, token) {
+			s = strings.ReplaceAll(s, token, url.PathEscape(v))
+		}
+	}
+	return s
+}
+
 // parseRequestURL 合并路径和参数；仅在拼接非空相对路径时移除基础 URL 尾斜杠。
 func parseRequestURL(c *Client, r *Request) error {
 	tempURL := r.RawURL
-	if len(r.RawPathParams) > 0 {
-		for p, v := range r.RawPathParams {
-			tempURL = strings.Replace(tempURL, "{"+p+"}", v, -1)
-		}
-	}
-	if len(r.PathParams) > 0 {
-		for p, v := range r.PathParams {
-			tempURL = strings.Replace(tempURL, "{"+p+"}", url.PathEscape(v), -1)
-		}
-	}
-	if len(c.RawPathParams) > 0 {
-		for p, v := range c.RawPathParams {
-			tempURL = strings.Replace(tempURL, "{"+p+"}", v, -1)
-		}
-	}
-	if len(c.PathParams) > 0 {
-		for p, v := range c.PathParams {
-			tempURL = strings.Replace(tempURL, "{"+p+"}", url.PathEscape(v), -1)
-		}
+	if strings.IndexByte(tempURL, '{') >= 0 {
+		tempURL = replacePathParams(tempURL, r.RawPathParams, r.PathParams)
+		tempURL = replacePathParams(tempURL, c.RawPathParams, c.PathParams)
 	}
 
 	// Parsing request URL
@@ -626,12 +593,8 @@ func encodeQueryParams(clientParams, requestParams url.Values) string {
 	// cannot over-allocate merely because the two maps contain the same keys.
 	// 合并后的 key 数不会少于较大一侧；该提示不会因两侧大量重名而过度预分配。
 	query := make(url.Values, max(len(clientParams), len(requestParams)))
-	for key, values := range clientParams {
-		query[key] = values
-	}
-	for key, values := range requestParams {
-		query[key] = values
-	}
+	maps.Copy(query, clientParams)
+	maps.Copy(query, requestParams)
 	return query.Encode()
 }
 
@@ -652,8 +615,9 @@ func parseRequestHeader(c *Client, r *Request) error {
 }
 
 func parseRequestCookie(c *Client, r *Request) error {
-	if len(c.Cookies) > 0 || r.RetryAttempt <= 0 {
+	if len(c.Cookies) > 0 && !r.commonCookiesAdded {
 		r.Cookies = append(r.Cookies, c.Cookies...)
+		r.commonCookiesAdded = true
 	}
 
 	return nil

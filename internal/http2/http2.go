@@ -6,69 +6,31 @@ package http2
 
 import (
 	"crypto/tls"
-	"os"
-	"strings"
+	"errors"
+	"fmt"
 
-	"golang.org/x/net/http/httpguts"
+	wire "golang.org/x/net/http2"
+
+	"github.com/jwwsjlm/req/v3/http2"
 )
-
-var (
-	VerboseLogs    bool
-	logFrameWrites bool
-	logFrameReads  bool
-)
-
-func init() {
-	e := os.Getenv("GODEBUG")
-	if strings.Contains(e, "http2debug=1") {
-		VerboseLogs = true
-	}
-	if strings.Contains(e, "http2debug=2") {
-		VerboseLogs = true
-		logFrameWrites = true
-		logFrameReads = true
-	}
-}
 
 const (
-	// ClientPreface is the string that must be sent by new
-	// connections from clients.
-	ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-
-	// NextProtoTLS is the NPN/ALPN protocol negotiated during
-	// HTTP/2's TLS setup.
-	NextProtoTLS = "h2"
-
-	// https://httpwg.org/specs/rfc7540.html#SettingValues
+	NextProtoTLS           = wire.NextProtoTLS
 	initialHeaderTableSize = 4096
-
-	initialWindowSize = 65535 // 6.9.2 Initial Flow Control Window Size
+	initialWindowSize      = 65535
 )
 
-var clientPreface = []byte(ClientPreface)
+var errFromPeer = errors.New("received from peer")
 
-// validWireHeaderFieldName reports whether v is a valid header field
-// name (key). See httpguts.ValidHeaderName for the base rules.
-//
-// Further, http2 says:
-//
-//	"Just as in HTTP/1.x, header field names are strings of ASCII
-//	characters that are compared in a case-insensitive
-//	fashion. However, header field names MUST be converted to
-//	lowercase prior to their encoding in HTTP/2. "
-func validWireHeaderFieldName(v string) bool {
-	if len(v) == 0 {
-		return false
+func errorToken(code wire.ErrCode) string {
+	if code > wire.ErrCodeHTTP11Required {
+		return fmt.Sprintf("ERR_UNKNOWN_%d", code)
 	}
-	for _, r := range v {
-		if !httpguts.IsTokenRune(r) {
-			return false
-		}
-		if 'A' <= r && r <= 'Z' {
-			return false
-		}
-	}
-	return true
+	return code.String()
+}
+
+func wirePriority(p http2.PriorityParam) wire.PriorityParam {
+	return wire.PriorityParam{StreamDep: p.StreamDep, Exclusive: p.Exclusive, Weight: p.Weight}
 }
 
 // mustUint31 保留负数检查；int32 本身已保证值不会超过 31 位正数上限。

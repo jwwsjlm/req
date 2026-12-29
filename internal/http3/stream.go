@@ -74,47 +74,40 @@ func newStream(
 }
 
 func (s *Stream) Read(b []byte) (int, error) {
-	if s.bytesRemainingInFrame == 0 {
-	parseLoop:
-		for {
-			frame, err := s.frameParser.ParseNext(s.qlogger)
-			if err != nil {
+	for s.bytesRemainingInFrame == 0 {
+		frame, err := s.frameParser.ParseNext(s.qlogger)
+		if err != nil {
+			return 0, err
+		}
+		switch f := frame.(type) {
+		case *dataFrame:
+			if s.parsedTrailer {
+				return 0, errors.New("DATA frame received after trailers")
+			}
+			s.bytesRemainingInFrame = f.Length
+		case *headersFrame:
+			if s.parsedTrailer {
+				qlogParsedHeadersFrame(s.qlogger, s.StreamID(), f, nil)
+				return 0, errors.New("additional HEADERS frame received after trailers")
+			}
+			s.parsedTrailer = true
+			if err := s.parseTrailer(s.datagramStream, f); err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
 				return 0, err
 			}
-			switch f := frame.(type) {
-			case *dataFrame:
-				if s.parsedTrailer {
-					return 0, errors.New("DATA frame received after trailers")
-				}
-				s.bytesRemainingInFrame = f.Length
-				break parseLoop
-			case *headersFrame:
-				if s.conn.isServer {
-					continue
-				}
-				if s.parsedTrailer {
-					maybeQlogInvalidHeadersFrame(s.qlogger, s.StreamID(), f.Length)
-					return 0, errors.New("additional HEADERS frame received after trailers")
-				}
-				s.parsedTrailer = true
-				return 0, s.parseTrailer(s.datagramStream, f)
-			default:
-				s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
-				// parseNextFrame skips over unknown frame types
-				// Therefore, this condition is only entered when we parsed another known frame type.
-				return 0, fmt.Errorf("peer sent an unexpected frame: %T", f)
-			}
+		default:
+			s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+			return 0, fmt.Errorf("peer sent an unexpected frame: %T", f)
 		}
 	}
 
-	var n int
-	var err error
-	if s.bytesRemainingInFrame < uint64(len(b)) {
-		n, err = s.datagramStream.Read(b[:s.bytesRemainingInFrame])
-	} else {
-		n, err = s.datagramStream.Read(b)
-	}
+	n, err := s.datagramStream.Read(b[:min(uint64(len(b)), s.bytesRemainingInFrame)])
 	s.bytesRemainingInFrame -= uint64(n)
+	if err == io.EOF && s.bytesRemainingInFrame != 0 {
+		err = io.ErrUnexpectedEOF
+	}
 	return n, err
 }
 
@@ -124,7 +117,7 @@ func (s *Stream) hasMoreData() bool {
 
 func (s *Stream) Write(b []byte) (int, error) {
 	s.buf = s.buf[:0]
-	s.buf = (&dataFrame{Length: uint64(len(b))}).Append(s.buf)
+	s.buf = dataFrame{Length: uint64(len(b))}.Append(s.buf)
 	if s.qlogger != nil {
 		s.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: s.StreamID(),
@@ -169,16 +162,15 @@ type RequestStream struct {
 
 	responseBody io.ReadCloser // set by ReadResponse
 
-	decoder            *qpack.Decoder
-	requestWriter      *requestWriter
-	maxHeaderBytes     int
-	reqDone            chan<- struct{}
-	disableCompression bool
-	response           *http.Response
+	decoder        *qpack.Decoder
+	requestWriter  *requestWriter
+	maxHeaderBytes int
+	reqDone        chan<- struct{}
+	response       *http.Response
 
 	sentRequest   bool
 	requestedGzip bool
-	isConnect     bool
+	method        string
 }
 
 func newRequestStream(
@@ -188,20 +180,18 @@ func newRequestStream(
 	requestWriter *requestWriter,
 	reqDone chan<- struct{},
 	decoder *qpack.Decoder,
-	disableCompression bool,
 	maxHeaderBytes int,
 	rsp *http.Response,
 ) *RequestStream {
 	return &RequestStream{
-		ctx:                ctx,
-		Options:            options,
-		str:                str,
-		requestWriter:      requestWriter,
-		reqDone:            reqDone,
-		decoder:            decoder,
-		disableCompression: disableCompression,
-		maxHeaderBytes:     maxHeaderBytes,
-		response:           rsp,
+		ctx:            ctx,
+		Options:        options,
+		str:            str,
+		requestWriter:  requestWriter,
+		reqDone:        reqDone,
+		decoder:        decoder,
+		maxHeaderBytes: maxHeaderBytes,
+		response:       rsp,
 	}
 }
 
@@ -304,7 +294,7 @@ func (s *RequestStream) sendRequestHeader(req *http.Request) error {
 	if s.sentRequest {
 		return errors.New("http3: invalid duplicate use of RequestStream.SendRequestHeader")
 	}
-	if !s.disableCompression && req.Method != http.MethodHead &&
+	if !s.DisableCompression && req.Method != http.MethodHead &&
 		req.Header.Get("Accept-Encoding") == "" && req.Header.Get("Range") == "" {
 		s.requestedGzip = true
 	}
@@ -316,7 +306,7 @@ func (s *RequestStream) sendRequestHeader(req *http.Request) error {
 		}
 	}
 
-	s.isConnect = req.Method == http.MethodConnect
+	s.method = req.Method
 	s.sentRequest = true
 	return s.requestWriter.WriteRequestHeader(s.str.datagramStream, req, s.requestedGzip, s.str.StreamID(), s.str.qlogger, headerDumps)
 }
@@ -343,22 +333,22 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 		return nil, errors.New("http3: expected first frame to be a HEADERS frame")
 	}
 	if hf.Length > uint64(s.maxHeaderBytes) {
-		maybeQlogInvalidHeadersFrame(s.str.qlogger, s.str.StreamID(), hf.Length)
+		qlogParsedHeadersFrame(s.str.qlogger, s.str.StreamID(), hf, nil)
 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeFrameError))
 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
 		return nil, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, s.maxHeaderBytes)
 	}
 	headerBlock := make([]byte, hf.Length)
 	if _, err := io.ReadFull(s.str.datagramStream, headerBlock); err != nil {
-		maybeQlogInvalidHeadersFrame(s.str.qlogger, s.str.StreamID(), hf.Length)
+		qlogParsedHeadersFrame(s.str.qlogger, s.str.StreamID(), hf, nil)
 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		return nil, fmt.Errorf("http3: failed to read response headers: %w", err)
 	}
 	decodeFn := s.decoder.Decode(headerBlock)
-	var hfs []qpack.HeaderField
+	var hfs []qlog.HeaderField
 	if s.str.qlogger != nil {
-		hfs = make([]qpack.HeaderField, 0, 16)
+		hfs = make([]qlog.HeaderField, 0, 16)
 	}
 	res := s.response
 	ds := dump.GetResponseHeaderDumpers(s.ctx, s.Dump)
@@ -377,36 +367,22 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 		return nil, fmt.Errorf("http3: invalid response: %w", err)
 	}
 
-	// Check that the server doesn't send more data in DATA frames than indicated by the Content-Length header (if set).
-	// See section 4.1.2 of RFC 9114.
-	respBody := newResponseBody(s.str, res.ContentLength, s.reqDone)
-
-	// Rules for when to set Content-Length are defined in https://tools.ietf.org/html/rfc7230#section-3.3.2.
-	isInformational := res.StatusCode >= 100 && res.StatusCode < 200
-	isNoContent := res.StatusCode == http.StatusNoContent
-	isSuccessfulConnect := s.isConnect && res.StatusCode >= 200 && res.StatusCode < 300
-	if (isInformational || isNoContent || isSuccessfulConnect) && res.ContentLength == -1 {
+	noBody := s.method == http.MethodHead || res.StatusCode < 200 || res.StatusCode == 204 || res.StatusCode == 304
+	tunnel := s.method == http.MethodConnect && res.StatusCode >= 200 && res.StatusCode < 300
+	length := res.ContentLength
+	if noBody {
+		length = 0
+	} else if tunnel {
+		length = -1
+	}
+	if (res.StatusCode < 200 || res.StatusCode == 204 || tunnel) && res.ContentLength == -1 {
 		res.ContentLength = 0
 	}
-	if s.requestedGzip && res.Header.Get("Content-Encoding") == "gzip" {
-		res.Header.Del("Content-Encoding")
-		res.Header.Del("Content-Length")
-		res.ContentLength = -1
-		s.responseBody = compress.NewGzipReader(respBody)
-		res.Uncompressed = true
-	} else if s.AutoDecompression {
-		contentEncoding := res.Header.Get("Content-Encoding")
-		if contentEncoding != "" {
-			res.Header.Del("Content-Encoding")
-			res.Header.Del("Content-Length")
-			res.ContentLength = -1
-			res.Uncompressed = true
-			res.Body = compress.NewCompressReader(respBody, contentEncoding)
-		}
-	} else {
-		s.responseBody = respBody
+	res.Body = newResponseBody(s.str, length, s.reqDone)
+	if !noBody && !tunnel {
+		compress.Decompress(res, s.requestedGzip, s.AutoDecompression)
 	}
-	res.Body = s.responseBody
+	s.responseBody = res.Body
 	return res, nil
 }
 

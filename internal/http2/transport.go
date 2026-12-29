@@ -24,14 +24,15 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"os"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
+	wire "golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 
 	"github.com/jwwsjlm/req/v3/http2"
@@ -72,22 +73,9 @@ const (
 type Transport struct {
 	*transport.Options
 
-	// DialTLS specifies an optional dial function for creating
-	// TLS connections for requests.
-	//
-	// If DialTLS is nil, tls.Dial is used.
-	//
-	// If the returned net.Conn has a ConnectionState method like tls.Conn,
-	// it will be used to set http.Response.TLS.
-	DialTLS func(network, addr string, cfg *tls.Config) (net.Conn, error)
-
 	// ConnPool optionally specifies an alternate connection pool to use.
 	// If nil, the default is used.
 	ConnPool ClientConnPool
-
-	// AllowHTTP, if true, permits HTTP/2 requests using the insecure,
-	// plain-text "http" scheme. Note that this does not enable h2c support.
-	AllowHTTP bool
 
 	// MaxHeaderListSize is the http2 SETTINGS_MAX_HEADER_LIST_SIZE to
 	// send in the initial settings frame. It is how many bytes
@@ -149,42 +137,21 @@ type Transport struct {
 	connPoolOrDef ClientConnPool // non-nil version of ConnPool
 }
 
-// newTimer creates a new time.Timer, or a synthetic timer in tests.
-func (t *Transport) newTimer(d time.Duration) timer {
-	return timeTimer{time.NewTimer(d)}
-}
-
-// afterFunc creates a new time.AfterFunc timer, or a synthetic timer in tests.
-func (t *Transport) afterFunc(d time.Duration, f func()) timer {
-	return timeTimer{time.AfterFunc(d, f)}
-}
-
-func (t *Transport) contextWithTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, d)
-}
-
-func (t *Transport) maxHeaderListSize() uint32 {
-	if t.MaxHeaderListSize == 0 {
+func maxHeaderListSize(size uint32) uint32 {
+	if size == 0 {
 		return 10 << 20
 	}
-	if t.MaxHeaderListSize == 0xffffffff {
+	if size == 0xffffffff {
 		return 0
 	}
-	return t.MaxHeaderListSize
+	return size
 }
 
 func (t *Transport) initialStreamID() uint32 {
-	id := t.InitialStreamID
-	if id == 0 || id > uint32(math.MaxInt32) {
+	if t.InitialStreamID > math.MaxInt32 {
 		return 1
 	}
-	if id%2 == 0 {
-		id++
-		if id > uint32(math.MaxInt32) {
-			return 1
-		}
-	}
-	return id
+	return t.InitialStreamID | 1
 }
 
 func (t *Transport) pingTimeout() time.Duration {
@@ -222,18 +189,18 @@ type ClientConn struct {
 	readerErr  error         // set before readerDone is closed
 
 	idleTimeout time.Duration // or 0 for never
-	idleTimer   timer
+	idleTimer   *time.Timer
 
 	mu              sync.Mutex // guards following
 	cond            *sync.Cond // hold mu; broadcast on flow/closed changes
 	flow            outflow    // our conn-level flow control quota (cs.outflow is per stream)
 	inflow          inflow     // peer's conn-level flow control
+	streamInflow    int32      // initial window advertised for each incoming stream
 	doNotReuse      bool       // whether conn is marked to not be reused for any future requests
-	closing         bool
 	closed          bool
 	seenSettings    bool                     // true if we've seen a settings frame, false otherwise
 	wantSettingsAck bool                     // we sent a SETTINGS frame and haven't heard back
-	goAway          *GoAwayFrame             // if non-nil, the GoAwayFrame we received
+	goAway          *wire.GoAwayFrame        // if non-nil, the wire.GoAwayFrame we received
 	goAwayDebug     string                   // goAway frame's debug data, retained as a string
 	streams         map[uint32]*clientStream // client-initiated
 	streamsReserved int                      // incr by ReserveNewRequest; decr on RoundTrip
@@ -259,7 +226,7 @@ type ClientConn struct {
 	// Only acquire both at the same time when changing peer settings.
 	wmu  sync.Mutex
 	bw   *bufio.Writer
-	fr   *Framer
+	fr   *wire.Framer
 	werr error        // first write error that has occurred
 	hbuf bytes.Buffer // HPACK encoder writes into this
 	henc *hpack.Encoder
@@ -268,18 +235,18 @@ type ClientConn struct {
 // clientStream is the state for a single HTTP/2 stream. One of these
 // is created for each Transport.RoundTrip call.
 type clientStream struct {
-	currentRequest *http.Request
-	cc             *ClientConn
+	cc *ClientConn
 
 	// Fields of Request that we may access even after the response body is closed.
 	ctx       context.Context
 	reqCancel <-chan struct{}
 
-	trace         *httptrace.ClientTrace // or nil
-	ID            uint32
-	bufPipe       pipe // buffered pipe with the flow-controlled response payload
-	requestedGzip bool
-	isHead        bool
+	trace               *httptrace.ClientTrace // or nil
+	ID                  uint32
+	bufPipe             pipe // buffered pipe with the flow-controlled response payload
+	requestedGzip       bool
+	isHead              bool
+	reservationReleased bool
 
 	abortOnce sync.Once
 	abort     chan struct{} // closed to signal stream should end immediately
@@ -307,25 +274,14 @@ type clientStream struct {
 
 	// owned by clientConnReadLoop:
 	firstByte    bool  // got the first response byte
-	pastHeaders  bool  // got first MetaHeadersFrame (actual headers)
-	pastTrailers bool  // got optional second MetaHeadersFrame (trailers)
+	pastHeaders  bool  // got first wire.MetaHeadersFrame (actual headers)
+	pastTrailers bool  // got optional second wire.MetaHeadersFrame (trailers)
 	num1xx       uint8 // number of 1xx responses seen
 	readClosed   bool  // peer sent an END_STREAM flag
 	readAborted  bool  // read loop reset the stream
 
 	trailer    http.Header  // accumulated trailers
 	resTrailer *http.Header // client's Response.Trailer
-}
-
-var got1xxFuncForTests func(int, textproto.MIMEHeader) error
-
-// get1xxTraceFunc returns the value of request's httptrace.ClientTrace.Got1xxResponse func,
-// if any. It returns nil if not set or if the Go version is too old.
-func (cs *clientStream) get1xxTraceFunc() func(int, textproto.MIMEHeader) error {
-	if fn := got1xxFuncForTests; fn != nil {
-		return fn
-	}
-	return traceGot1xxResponseFunc(cs.trace)
 }
 
 func (cs *clientStream) abortStream(err error) {
@@ -339,7 +295,8 @@ func (cs *clientStream) abortStreamLocked(err error) {
 		cs.abortErr = err
 		close(cs.abort)
 	})
-	if cs.reqBody != nil {
+	// The transport can reuse an untouched body if the connection lost its slot.
+	if cs.reqBody != nil && err != errClientConnUnusable {
 		cs.closeReqBodyLocked()
 	}
 	// TODO(dneil): Clean up tests where cs.cc.cond is nil.
@@ -438,6 +395,20 @@ func (t *Transport) RoundTripOnlyCachedConn(req *http.Request) (*http.Response, 
 	return t.RoundTripOpt(req, RoundTripOpt{OnlyCachedConn: true})
 }
 
+func (t *Transport) RoundTripOnConn(req *http.Request, key string) (*http.Response, error) {
+	cc, err := t.connPool().GetClientConn(req, key, false)
+	if err != nil {
+		return nil, err
+	}
+	traceGotConn(req, cc, true)
+	res, err := cc.roundTrip(req, true)
+	if err == errClientConnUnusable {
+		// No stream was opened. Let the caller re-establish the original route.
+		return nil, ErrNoCachedConn
+	}
+	return res, err
+}
+
 func (t *Transport) AddConn(conn net.Conn, addr string) (used bool, err error) {
 	used, err = t.connPool().AddConnIfNeeded(addr, t, conn)
 	return
@@ -445,7 +416,10 @@ func (t *Transport) AddConn(conn net.Conn, addr string) (used bool, err error) {
 
 // RoundTripOpt is like RoundTrip, but takes options.
 func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
-	if !(req.URL.Scheme == "https" || (req.URL.Scheme == "http" && t.AllowHTTP)) {
+	if !(req.URL.Scheme == "https" || (req.URL.Scheme == "http" && t.EnableH2C)) {
+		if req.Body != nil {
+			req.Body.Close()
+		}
 		return nil, errors.New("http2: unsupported scheme")
 	}
 
@@ -453,22 +427,20 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	var cc *ClientConn
 	var err error
 	if opt.OnlyCachedConn {
-		cc, err = t.connPool().GetClientConn(req, addr, false)
-		if err != nil {
-			return nil, err
-		}
-		traceGotConn(req, cc, true)
-		return cc.RoundTrip(req)
+		return t.RoundTripOnConn(req, addr)
 	}
 	for retry := 0; ; retry++ {
 		cc, err = t.connPool().GetClientConn(req, addr, true)
 		if err != nil {
+			if req.Body != nil {
+				req.Body.Close()
+			}
 			t.vlogf("http2: Transport failed to get client conn for %s: %v", addr, err)
 			return nil, err
 		}
 		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
 		traceGotConn(req, cc, reused)
-		res, err := cc.RoundTrip(req)
+		res, err := cc.roundTrip(req, retry <= 6 && req.GetBody == nil)
 		if err != nil && retry <= 6 {
 			roundTripErr := err
 			if req, err = shouldRetryRequest(req, err); err == nil {
@@ -480,13 +452,16 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 				backoff := float64(uint(1) << (uint(retry) - 1))
 				backoff += backoff * (0.1 * mathrand.Float64())
 				d := time.Second * time.Duration(backoff)
-				tm := t.newTimer(d)
+				tm := time.NewTimer(d)
 				select {
-				case <-tm.C():
+				case <-tm.C:
 					t.vlogf("RoundTrip retrying after failure: %v", roundTripErr)
 					continue
 				case <-req.Context().Done():
 					tm.Stop()
+					if req.Body != nil {
+						req.Body.Close()
+					}
 					err = req.Context().Err()
 				}
 			}
@@ -552,34 +527,59 @@ func CanRetryError(err error) bool {
 	if err == errClientConnUnusable || err == errClientConnGotGoAway {
 		return true
 	}
-	if se, ok := err.(StreamError); ok {
-		if se.Code == ErrCodeProtocol && se.Cause == errFromPeer {
+	if se, ok := err.(wire.StreamError); ok {
+		if se.Code == wire.ErrCodeProtocol && se.Cause == errFromPeer {
 			// See golang/go#47635, golang/go#42777
 			return true
 		}
-		return se.Code == ErrCodeRefusedStream
+		return se.Code == wire.ErrCodeRefusedStream
 	}
 	return false
 }
 
-func (t *Transport) dialClientConn(ctx context.Context, addr string, singleUse bool) (*ClientConn, error) {
+func (t *Transport) dialClientConn(ctx context.Context, key string, singleUse bool) (*ClientConn, error) {
+	addr, plain := strings.CutPrefix(key, "http://")
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	tconn, err := t.dialTLS(ctx)("tcp", addr, t.newTLSConfig(host))
+	var conn net.Conn
+	switch {
+	case t.DialTLSContext != nil:
+		conn, err = t.DialTLSContext(ctx, "tcp", addr)
+		if conn == nil && err == nil {
+			err = errors.New("net/http: Transport.DialTLSContext returned (nil, nil)")
+		}
+		if tc, ok := conn.(reqtls.Conn); ok && !plain && err == nil {
+			_, err = transport.Handshake(ctx, httptrace.ContextClientTrace(ctx), tc, 0)
+		}
+	case plain:
+		conn, err = transport.Dial(ctx, t.Options, "tcp", addr)
+	default:
+		tlsConn, dialErr := t.dialTLSWithContext(ctx, "tcp", addr, t.newTLSConfig(host))
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		state := tlsConn.ConnectionState()
+		//lint:ignore SA1019 Preserve the legacy ALPN contract for custom TLS connections.
+		if state.NegotiatedProtocol != NextProtoTLS || !state.NegotiatedProtocolIsMutual {
+			tlsConn.Close()
+			return nil, fmt.Errorf("http2: unexpected ALPN protocol %q; want %q", state.NegotiatedProtocol, NextProtoTLS)
+		}
+		conn = tlsConn
+	}
 	if err != nil {
 		return nil, err
 	}
-	return t.newClientConn(tconn, singleUse)
+	return t.newClientConn(conn, singleUse)
 }
 
 func (t *Transport) newTLSConfig(host string) *tls.Config {
 	cfg := new(tls.Config)
 	if c := t.TLSClientConfig; c != nil {
-		*cfg = *c.Clone()
+		cfg = c.Clone()
 	}
-	if !strSliceContains(cfg.NextProtos, NextProtoTLS) {
+	if !slices.Contains(cfg.NextProtos, NextProtoTLS) {
 		cfg.NextProtos = append([]string{NextProtoTLS}, cfg.NextProtos...)
 	}
 	if cfg.ServerName == "" {
@@ -588,205 +588,31 @@ func (t *Transport) newTLSConfig(host string) *tls.Config {
 	return cfg
 }
 
-var zeroDialer net.Dialer
+type tlsHandshakeTimeoutError = transport.TLSHandshakeTimeoutError
 
-type tlsHandshakeTimeoutError struct{}
-
-func (tlsHandshakeTimeoutError) Timeout() bool   { return true }
-func (tlsHandshakeTimeoutError) Temporary() bool { return true }
-func (tlsHandshakeTimeoutError) Error() string   { return "net/http: TLS handshake timeout" }
-
-// dialTCP dials a TCP connection, preferring a custom DialContext when set.
-func (t *Transport) dialTCP(ctx context.Context, network, addr string) (net.Conn, error) {
-	if t.DialContext != nil {
-		c, err := t.DialContext(ctx, network, addr)
-		if c == nil && err == nil {
-			err = errors.New("net/http: Transport.DialContext hook returned (nil, nil)")
-		}
-		return c, err
-	}
-	return zeroDialer.DialContext(ctx, network, addr)
-}
-
-// dialTLSWithContext uses tls.Dialer, added in Go 1.15, to open a TLS
-// connection. When DialContext is set (e.g. via Client.SetDial / SetResolver /
-// SetHosts), the custom dialer is used for the underlying TCP connection.
 func (t *Transport) dialTLSWithContext(ctx context.Context, network, addr string, cfg *tls.Config) (reqtls.Conn, error) {
-	if t.TLSHandshakeContext != nil {
-		plainConn, err := t.dialTCP(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		var firstTLSHost string
-		if firstTLSHost, _, err = net.SplitHostPort(addr); err != nil {
-			plainConn.Close()
-			return nil, err
-		}
-		trace := httptrace.ContextClientTrace(ctx)
-		hookCtx, cancelHook := context.WithCancel(ctx)
-		defer cancelHook()
-
-		var timeout <-chan time.Time
-		var timer *time.Timer
-		if d := t.TLSHandshakeTimeout; d != 0 {
-			timer = time.NewTimer(d)
-			timeout = timer.C
-			defer timer.Stop()
-		}
-		if trace != nil && trace.TLSHandshakeStart != nil {
-			trace.TLSHandshakeStart()
-		}
-
-		type handshakeResult struct {
-			conn  net.Conn
-			state *tls.ConnectionState
-			err   error
-		}
-		resultc := make(chan handshakeResult)
-		abandoned := make(chan struct{})
-		go func() {
-			conn, state, err := t.TLSHandshakeContext(hookCtx, firstTLSHost, plainConn)
-			if err == nil && (conn == nil || state == nil) {
-				err = errors.New("net/http: TLSHandshakeContext hook returned an incomplete result")
-			}
-			result := handshakeResult{conn: conn, state: state, err: err}
-			select {
-			case resultc <- result:
-			case <-abandoned:
-				if result.conn != nil {
-					result.conn.Close()
-				}
-			}
-		}()
-
-		select {
-		case result := <-resultc:
-			if result.err != nil {
-				plainConn.Close()
-				if result.conn != nil {
-					result.conn.Close()
-				}
-				if trace != nil && trace.TLSHandshakeDone != nil {
-					trace.TLSHandshakeDone(tls.ConnectionState{}, result.err)
-				}
-				return nil, result.err
-			}
-			tlsConn, ok := result.conn.(reqtls.Conn)
-			if !ok {
-				plainConn.Close()
-				result.conn.Close()
-				err := errors.New("net/http: TLSHandshakeContext hook returned a connection without TLS state support")
-				if trace != nil && trace.TLSHandshakeDone != nil {
-					trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-				}
-				return nil, err
-			}
-			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(*result.state, nil)
-			}
-			// On success the hook owns plainConn and must have wrapped it, or
-			// closed it before returning this independent TLS connection.
-			return tlsConn, nil
-		case <-ctx.Done():
-			cancelHook()
-			plainConn.Close()
-			close(abandoned)
-			err := ctx.Err()
-			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-			}
-			return nil, err
-		case <-timeout:
-			cancelHook()
-			plainConn.Close()
-			close(abandoned)
-			err := tlsHandshakeTimeoutError{}
-			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-			}
-			return nil, err
-		}
-	}
-
-	// Custom DialContext: dial TCP first, then perform TLS handshake so
-	// SetResolver / SetHosts / SetDial apply to HTTP/2 as well.
-	// Handshake timeout / trace handling matches HTTP/1 persistConn.addTLS.
-	if t.DialContext != nil {
-		conn, err := t.dialTCP(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		tlsCn := tls.Client(conn, cfg)
-		trace := httptrace.ContextClientTrace(ctx)
-		errc := make(chan error, 2)
-		var timer *time.Timer
-		if d := t.TLSHandshakeTimeout; d != 0 {
-			timer = time.AfterFunc(d, func() {
-				errc <- tlsHandshakeTimeoutError{}
-			})
-		}
-		go func() {
-			if trace != nil && trace.TLSHandshakeStart != nil {
-				trace.TLSHandshakeStart()
-			}
-			err := tlsCn.HandshakeContext(ctx)
-			if timer != nil {
-				timer.Stop()
-			}
-			errc <- err
-		}()
-		if err := <-errc; err != nil {
-			conn.Close()
-			if err == (tlsHandshakeTimeoutError{}) {
-				// Wait for HandshakeContext to return after close.
-				<-errc
-			}
-			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-			}
-			return nil, err
-		}
-		if trace != nil && trace.TLSHandshakeDone != nil {
-			trace.TLSHandshakeDone(tlsCn.ConnectionState(), nil)
-		}
-		return tlsCn, nil
-	}
-
-	dialer := &tls.Dialer{
-		Config: cfg,
-	}
-	conn, err := dialer.DialContext(ctx, network, addr)
+	plain, err := transport.Dial(ctx, t.Options, network, addr)
 	if err != nil {
 		return nil, err
 	}
-	tlsCn := conn.(reqtls.Conn)
-	return tlsCn, nil
-}
-
-func (t *Transport) dialTLS(ctx context.Context) func(string, string, *tls.Config) (net.Conn, error) {
-	if t.DialTLS != nil {
-		return t.DialTLS
-	}
-	if t.DialTLSContext != nil {
-		return func(network string, addr string, cfg *tls.Config) (net.Conn, error) {
-			return t.DialTLSContext(ctx, network, addr)
+	trace := httptrace.ContextClientTrace(ctx)
+	if t.TLSHandshakeContext != nil {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			plain.Close()
+			return nil, err
 		}
-	}
-	return func(network, addr string, cfg *tls.Config) (net.Conn, error) {
-		tlsCn, err := t.dialTLSWithContext(ctx, network, addr, cfg)
+		conn, _, err := transport.CustomHandshake(ctx, trace, t.Options, host, plain, true)
 		if err != nil {
 			return nil, err
 		}
-		state := tlsCn.ConnectionState()
-		if p := state.NegotiatedProtocol; p != NextProtoTLS {
-			return nil, fmt.Errorf("http2: unexpected ALPN protocol %q; want %q", p, NextProtoTLS)
-		}
-		//lint:ignore SA1019 Preserve the legacy ALPN contract for custom TLS connections.
-		if !state.NegotiatedProtocolIsMutual {
-			return nil, errors.New("http2: could not negotiate protocol mutually")
-		}
-		return tlsCn, nil
+		return conn.(reqtls.Conn), nil
 	}
+	conn := tls.Client(plain, cfg)
+	if _, err := transport.Handshake(ctx, trace, conn, t.TLSHandshakeTimeout); err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (t *Transport) NewClientConn(c net.Conn) (*ClientConn, error) {
@@ -799,6 +625,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 		tconn:                 c,
 		readerDone:            make(chan struct{}),
 		nextStreamID:          t.initialStreamID(),
+		streamInflow:          initialWindowSize,
 		maxFrameSize:          16 << 10,                    // spec default
 		initialWindowSize:     65535,                       // spec default
 		maxConcurrentStreams:  initialMaxConcurrentStreams, // "infinite", per spec. Use a smaller value until we have received server settings.
@@ -809,19 +636,37 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 		pings:                 make(map[[8]byte]chan struct{}),
 		reqHeaderMu:           make(chan struct{}, 1),
 	}
-	if VerboseLogs {
+	if wire.VerboseLogs {
 		t.vlogf("http2: Transport creating client conn %p to %v", cc, c.RemoteAddr())
 	}
 
 	cc.cond = sync.NewCond(&cc.mu)
 
 	var headerTableSize uint32 = initialHeaderTableSize
+	var readFrameSize uint32 = 16 << 10
+	headerLimit := t.MaxHeaderListSize
+	connFlow := t.ConnectionFlow
+	if connFlow == 0 {
+		connFlow = transportDefaultConnFlow
+	} else if connFlow > math.MaxInt32-initialWindowSize {
+		c.Close()
+		return nil, wire.ConnectionError(wire.ErrCodeFlowControl)
+	}
+	initialSettings := make([]wire.Setting, 0, max(3, len(t.Settings)))
 	for _, setting := range t.Settings {
+		s := wire.Setting{ID: wire.SettingID(setting.ID), Val: setting.Val}
+		if err := s.Valid(); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("http2: invalid %v: %w", s, err)
+		}
+		initialSettings = append(initialSettings, s)
 		switch setting.ID {
 		case http2.SettingMaxFrameSize:
-			cc.maxFrameSize = setting.Val
+			readFrameSize = setting.Val
+		case http2.SettingInitialWindowSize:
+			cc.streamInflow = int32(setting.Val)
 		case http2.SettingMaxHeaderListSize:
-			t.MaxHeaderListSize = setting.Val
+			headerLimit = setting.Val
 		case http2.SettingHeaderTableSize:
 			headerTableSize = setting.Val
 		}
@@ -837,13 +682,10 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 		err:     &cc.werr,
 	})
 	cc.br = bufio.NewReader(c)
-	cc.fr = NewFramer(cc.bw, cc.br)
-	cc.fr.cc = cc
-	if t.CountError != nil {
-		cc.fr.countError = t.CountError
-	}
+	cc.fr = wire.NewFramer(cc.bw, cc.br)
+	cc.fr.SetMaxReadFrameSize(readFrameSize)
 	cc.fr.ReadMetaHeaders = hpack.NewDecoder(headerTableSize, nil)
-	cc.fr.MaxHeaderListSize = t.maxHeaderListSize()
+	cc.fr.MaxHeaderListSize = maxHeaderListSize(headerLimit)
 
 	// TODO: SetMaxDynamicTableSize, SetMaxDynamicTableSizeLimit on
 	// henc in response to SETTINGS frames?
@@ -854,30 +696,35 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 		cc.tlsState = &state
 	}
 
-	var initialSettings []http2.Setting
-	if len(t.Settings) > 0 {
-		initialSettings = t.Settings
-	} else {
-		initialSettings = []http2.Setting{
-			{ID: http2.SettingEnablePush, Val: 0},
-			{ID: http2.SettingInitialWindowSize, Val: transportDefaultStreamFlow},
-		}
-		if max := t.maxHeaderListSize(); max != 0 {
-			initialSettings = append(initialSettings, http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: max})
+	if len(initialSettings) == 0 {
+		cc.streamInflow = transportDefaultStreamFlow
+		initialSettings = append(initialSettings,
+			wire.Setting{ID: wire.SettingEnablePush, Val: 0},
+			wire.Setting{ID: wire.SettingInitialWindowSize, Val: transportDefaultStreamFlow})
+		if limit := cc.fr.MaxHeaderListSize; limit != 0 {
+			initialSettings = append(initialSettings, wire.Setting{ID: wire.SettingMaxHeaderListSize, Val: limit})
 		}
 	}
 
-	cc.bw.Write(clientPreface)
-	cc.fr.WriteSettings(initialSettings...)
-	connFlow := cc.t.ConnectionFlow
-	if connFlow < 1 {
-		connFlow = transportDefaultConnFlow
+	if t.HeaderPriority.StreamDep > math.MaxInt32 {
+		c.Close()
+		return nil, errors.New("http2: invalid header stream dependency")
 	}
+	cc.bw.WriteString(wire.ClientPreface)
+	cc.fr.WriteSettings(initialSettings...)
 	cc.fr.WriteWindowUpdate(0, connFlow)
 
 	for _, p := range t.PriorityFrames {
-		cc.fr.WritePriority(p.StreamID, p.PriorityParam)
-		cc.nextStreamID = p.StreamID + 2
+		if p.StreamID == p.PriorityParam.StreamDep {
+			c.Close()
+			return nil, fmt.Errorf("http2: stream %d depends on itself", p.StreamID)
+		}
+		if err := cc.fr.WritePriority(p.StreamID, wirePriority(p.PriorityParam)); err != nil {
+			c.Close()
+			return nil, err
+		}
+		// PRIORITY doesn't open a stream. Keep the first usable odd ID after the priorities.
+		cc.nextStreamID = max(cc.nextStreamID, min(math.MaxInt32, (p.StreamID+1)|1))
 	}
 
 	cc.inflow.init(int32(connFlow) + initialWindowSize)
@@ -890,7 +737,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 	// Start the idle timer after the connection is fully initialized.
 	if d := t.IdleConnTimeout; d != 0 {
 		cc.idleTimeout = d
-		cc.idleTimer = t.afterFunc(d, cc.onIdleTimeout)
+		cc.idleTimer = time.AfterFunc(d, cc.onIdleTimeout)
 	}
 
 	go cc.readLoop()
@@ -901,7 +748,7 @@ func (cc *ClientConn) healthCheck() {
 	pingTimeout := cc.t.pingTimeout()
 	// We don't need to periodically ping in the health check, because the readLoop of ClientConn will
 	// trigger the healthCheck again if there is no frame received.
-	ctx, cancel := cc.t.contextWithTimeout(context.Background(), pingTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 	defer cancel()
 	cc.vlogf("http2: Transport sending health check")
 	err := cc.Ping(ctx)
@@ -921,7 +768,7 @@ func (cc *ClientConn) SetDoNotReuse() {
 	cc.doNotReuse = true
 }
 
-func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
+func (cc *ClientConn) setGoAway(f *wire.GoAwayFrame) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 
@@ -932,7 +779,7 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	if cc.goAwayDebug == "" {
 		cc.goAwayDebug = string(f.DebugData())
 	}
-	if old != nil && old.ErrCode != ErrCodeNo {
+	if old != nil && old.ErrCode != wire.ErrCodeNo {
 		cc.goAway.ErrCode = old.ErrCode
 	}
 	last := f.LastStreamID
@@ -943,7 +790,7 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 			// without doing so. Either way, leave the stream alone for now.
 			continue
 		}
-		if streamID == 1 && cc.goAway.ErrCode != ErrCodeNo {
+		if streamID == 1 && cc.goAway.ErrCode != wire.ErrCodeNo {
 			// Don't retry the first stream on a connection if we get a non-NO error.
 			// If the server is sending an error on a new connection,
 			// retrying the request on a new one probably isn't going to work.
@@ -973,77 +820,25 @@ func (cc *ClientConn) CanTakeNewRequest() bool {
 func (cc *ClientConn) ReserveNewRequest() bool {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if st := cc.idleStateLocked(); !st.canTakeNewRequest {
+	if !cc.canTakeNewRequestLocked() {
 		return false
 	}
 	cc.streamsReserved++
 	return true
 }
 
-// ClientConnState describes the state of a ClientConn.
-type ClientConnState struct {
-	// Closed is whether the connection is closed.
-	Closed bool
-
-	// Closing is whether the connection is in the process of
-	// closing. It may be closing due to shutdown, being a
-	// single-use connection, being marked as DoNotReuse, or
-	// having received a GOAWAY frame.
-	Closing bool
-
-	// StreamsActive is how many streams are active.
-	StreamsActive int
-
-	// StreamsReserved is how many streams have been reserved via
-	// ClientConn.ReserveNewRequest.
-	StreamsReserved int
-
-	// StreamsPending is how many requests have been sent in excess
-	// of the peer's advertised MaxConcurrentStreams setting and
-	// are waiting for other streams to complete.
-	StreamsPending int
-
-	// MaxConcurrentStreams is how many concurrent streams the
-	// peer advertised as acceptable. Zero means no SETTINGS
-	// frame has been received yet.
-	MaxConcurrentStreams uint32
-
-	// LastIdle, if non-zero, is when the connection last
-	// transitioned to idle state.
-	LastIdle time.Time
-}
-
-// clientConnIdleState describes the suitability of a client
-// connection to initiate a new RoundTrip request.
-type clientConnIdleState struct {
-	canTakeNewRequest bool
-}
-
-func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
-	if cc.singleUse && cc.nextStreamID > 1 {
-		return
-	}
-	var maxConcurrentOkay bool
-	if cc.t.StrictMaxConcurrentStreams {
-		// We'll tell the caller we can take a new request to
-		// prevent the caller from dialing a new TCP
-		// connection, but then we'll block later before
-		// writing it.
-		maxConcurrentOkay = true
-	} else {
-		maxConcurrentOkay = int64(len(cc.streams)+cc.streamsReserved+1) <= int64(cc.maxConcurrentStreams)
-	}
-
-	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && maxConcurrentOkay &&
-		!cc.doNotReuse &&
-		int64(cc.nextStreamID)+2*int64(cc.pendingRequests) < math.MaxInt32 &&
-		!cc.tooIdleLocked()
-	return
-}
-
 func (cc *ClientConn) canTakeNewRequestLocked() bool {
-	st := cc.idleStateLocked()
-	return st.canTakeNewRequest
+	queued := int64(cc.streamsReserved) + int64(cc.pendingRequests)
+	if cc.singleUse && queued > 0 {
+		return false
+	}
+	// Strict mode queues requests on this connection instead of opening another one.
+	if !cc.t.StrictMaxConcurrentStreams && int64(len(cc.streams))+int64(cc.streamsReserved) >= int64(cc.maxConcurrentStreams) {
+		return false
+	}
+	return cc.goAway == nil && !cc.closed && !cc.doNotReuse &&
+		int64(cc.nextStreamID)+2*queued <= math.MaxInt32 &&
+		!cc.tooIdleLocked()
 }
 
 // tooIdleLocked reports whether this connection has been sitting idle
@@ -1086,7 +881,7 @@ func (cc *ClientConn) forceCloseConn() {
 
 func (cc *ClientConn) closeIfIdle() {
 	cc.mu.Lock()
-	if len(cc.streams) > 0 || cc.streamsReserved > 0 {
+	if cc.closed || len(cc.streams) > 0 || cc.streamsReserved > 0 {
 		cc.mu.Unlock()
 		return
 	}
@@ -1095,74 +890,10 @@ func (cc *ClientConn) closeIfIdle() {
 	// TODO: do clients send GOAWAY too? maybe? Just Close:
 	cc.mu.Unlock()
 
-	if VerboseLogs {
+	if wire.VerboseLogs {
 		cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, nextID-2)
 	}
 	cc.closeConn()
-}
-
-var shutdownEnterWaitStateHook = func() {}
-
-// Shutdown gracefully closes the client connection, waiting for running streams to complete.
-func (cc *ClientConn) Shutdown(ctx context.Context) error {
-	if err := cc.sendGoAway(); err != nil {
-		return err
-	}
-	// Wait for all in-flight streams to complete or connection to close
-	done := make(chan struct{})
-	cancelled := false // guarded by cc.mu
-	go func() {
-		cc.mu.Lock()
-		defer cc.mu.Unlock()
-		for {
-			if len(cc.streams) == 0 || cc.closed {
-				cc.closed = true
-				close(done)
-				break
-			}
-			if cancelled {
-				break
-			}
-			cc.cond.Wait()
-		}
-	}()
-	shutdownEnterWaitStateHook()
-	select {
-	case <-done:
-		cc.closeConn()
-		return nil
-	case <-ctx.Done():
-		cc.mu.Lock()
-		// Free the goroutine above
-		cancelled = true
-		cc.cond.Broadcast()
-		cc.mu.Unlock()
-		return ctx.Err()
-	}
-}
-
-func (cc *ClientConn) sendGoAway() error {
-	cc.mu.Lock()
-	closing := cc.closing
-	cc.closing = true
-	maxStreamID := cc.nextStreamID
-	cc.mu.Unlock()
-	if closing {
-		// GOAWAY sent already
-		return nil
-	}
-
-	cc.wmu.Lock()
-	defer cc.wmu.Unlock()
-	// Send a graceful shutdown frame to server
-	if err := cc.fr.WriteGoAway(maxStreamID, ErrCodeNo, nil); err != nil {
-		return err
-	}
-	if err := cc.bw.Flush(); err != nil {
-		return err
-	}
-	// Prevent new requests
-	return nil
 }
 
 // closes the client connection immediately. In-flight requests are interrupted.
@@ -1180,7 +911,7 @@ func (cc *ClientConn) closeForError(err error) {
 
 // Close closes the client connection immediately.
 //
-// In-flight requests are interrupted. For a graceful shutdown, use Shutdown instead.
+// In-flight requests are interrupted.
 func (cc *ClientConn) Close() error {
 	err := errors.New("http2: client connection force closed via ClientConn.Close")
 	cc.closeForError(err)
@@ -1233,25 +964,6 @@ func checkConnHeaders(req *http.Request) error {
 	return nil
 }
 
-// actualContentLength returns a sanitized version of
-// req.ContentLength, where 0 actually means zero (not unknown) and -1
-// means unknown.
-func actualContentLength(req *http.Request) int64 {
-	if req.Body == nil || req.Body == http.NoBody {
-		return 0
-	}
-	if req.ContentLength != 0 {
-		return req.ContentLength
-	}
-	return -1
-}
-
-func (cc *ClientConn) decrStreamReservations() {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	cc.decrStreamReservationsLocked()
-}
-
 func (cc *ClientConn) decrStreamReservationsLocked() {
 	if cc.streamsReserved > 0 {
 		cc.streamsReserved--
@@ -1259,23 +971,22 @@ func (cc *ClientConn) decrStreamReservationsLocked() {
 }
 
 func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
-	return cc.roundTrip(req, nil)
+	return cc.roundTrip(req, false)
 }
 
-func (cc *ClientConn) roundTrip(req *http.Request, streamf func(*clientStream)) (*http.Response, error) {
+func (cc *ClientConn) roundTrip(req *http.Request, retryUnopened bool) (*http.Response, error) {
 	if cc.t != nil && cc.t.Debugf != nil {
 		cc.t.Debugf("HTTP/2 %s %s", req.Method, req.URL.String())
 	}
 	ctx := req.Context()
 	cs := &clientStream{
-		currentRequest: req,
-		cc:             cc,
-		ctx:            ctx,
+		cc:  cc,
+		ctx: ctx,
 		//lint:ignore SA1019 Preserve net/http Request.Cancel compatibility; new callers should use Context.
 		reqCancel:            req.Cancel,
 		isHead:               req.Method == "HEAD",
 		reqBody:              req.Body,
-		reqBodyContentLength: actualContentLength(req),
+		reqBodyContentLength: header.ContentLength(req),
 		trace:                httptrace.ContextClientTrace(ctx),
 		peerClosed:           make(chan struct{}),
 		abort:                make(chan struct{}),
@@ -1302,7 +1013,10 @@ func (cc *ClientConn) roundTrip(req *http.Request, streamf func(*clientStream)) 
 		// anyway. See https://golang.org/issue/8923
 		cs.requestedGzip = true
 	}
-	go cs.doRequest(req, streamf)
+	go func() {
+		err := cs.writeRequest(req)
+		cs.cleanupWriteRequest(err, retryUnopened && err == errClientConnUnusable)
+	}()
 
 	waitDone := func() error {
 		select {
@@ -1331,7 +1045,7 @@ func (cc *ClientConn) roundTrip(req *http.Request, streamf func(*clientStream)) 
 		}
 		res.Request = req
 		res.TLS = cc.tlsState
-		if res.Body == noBody && actualContentLength(req) == 0 {
+		if res.Body == noBody && cs.reqBodyContentLength == 0 {
 			// If there isn't a request or response body still being
 			// written, then wait for the stream to be closed before
 			// RoundTrip returns.
@@ -1342,23 +1056,11 @@ func (cc *ClientConn) roundTrip(req *http.Request, streamf func(*clientStream)) 
 		return res, nil
 	}
 
-	cancelRequest := func(cs *clientStream, err error) error {
+	waitBodyClose := func(err error) error {
 		cs.cc.mu.Lock()
 		bodyClosed := cs.reqBodyClosed
 		cs.cc.mu.Unlock()
-		// Wait for the request body to be closed.
-		//
-		// If nothing closed the body before now, abortStreamLocked
-		// will have started a goroutine to close it.
-		//
-		// Closing the body before returning avoids a race condition
-		// with net/http checking its readTrackingBody to see if the
-		// body was read from or closed. See golang/go#60041.
-		//
-		// The body is closed in a separate goroutine without the
-		// connection mutex held, but dropping the mutex before waiting
-		// will keep us from holding it indefinitely if the body
-		// close is slow for some reason.
+		// The caller can inspect readTrackingBody as soon as we return (Go issue 60041).
 		if bodyClosed != nil {
 			<-bodyClosed
 		}
@@ -1378,26 +1080,20 @@ func (cc *ClientConn) roundTrip(req *http.Request, streamf func(*clientStream)) 
 				// golang.org/issue/49645
 				return handleResponseHeaders()
 			default:
-				waitDone()
+				if waitDone() != nil {
+					return nil, waitBodyClose(cs.abortErr)
+				}
 				return nil, cs.abortErr
 			}
 		case <-ctx.Done():
 			err := ctx.Err()
 			cs.abortStream(err)
-			return nil, cancelRequest(cs, err)
+			return nil, waitBodyClose(err)
 		case <-cs.reqCancel:
 			cs.abortStream(common.ErrRequestCanceled)
-			return nil, cancelRequest(cs, common.ErrRequestCanceled)
+			return nil, waitBodyClose(common.ErrRequestCanceled)
 		}
 	}
-}
-
-// doRequest runs for the duration of the request lifetime.
-//
-// It sends the request and performs post-request cleanup (closing Request.Body, etc.).
-func (cs *clientStream) doRequest(req *http.Request, streamf func(*clientStream)) {
-	err := cs.writeRequest(req, streamf)
-	cs.cleanupWriteRequest(err)
 }
 
 // writeRequest sends a request.
@@ -1406,8 +1102,8 @@ func (cs *clientStream) doRequest(req *http.Request, streamf func(*clientStream)
 // and the request stream is half-closed by the peer.
 //
 // It returns non-nil if the request ends otherwise.
-// If the returned error is StreamError, the error Code may be used in resetting the stream.
-func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStream)) (err error) {
+// If the returned error is wire.StreamError, the error Code may be used in resetting the stream.
+func (cs *clientStream) writeRequest(req *http.Request) (err error) {
 	cc := cs.cc
 	ctx := cs.ctx
 
@@ -1434,6 +1130,7 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 		cc.idleTimer.Stop()
 	}
 	cc.decrStreamReservationsLocked()
+	cs.reservationReleased = true
 	if err := cc.awaitOpenSlotForStreamLocked(cs); err != nil {
 		cc.mu.Unlock()
 		<-cc.reqHeaderMu
@@ -1444,10 +1141,6 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 		cc.doNotReuse = true
 	}
 	cc.mu.Unlock()
-
-	if streamf != nil {
-		streamf(cs)
-	}
 
 	continueTimeout := cc.t.ExpectContinueTimeout
 	if continueTimeout != 0 {
@@ -1523,9 +1216,9 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 	var respHeaderTimer <-chan time.Time
 	var respHeaderRecv chan struct{}
 	if d := cc.responseHeaderTimeout(); d != 0 {
-		timer := cc.t.newTimer(d)
+		timer := time.NewTimer(d)
 		defer timer.Stop()
-		respHeaderTimer = timer.C()
+		respHeaderTimer = timer.C
 		respHeaderRecv = cs.respHeaderRecv
 	}
 	// Wait until the peer half-closes its end of the stream,
@@ -1578,9 +1271,8 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request, dumps []*dump.D
 		return err
 	}
 	hasTrailers := trailers != ""
-	contentLen := actualContentLength(req)
-	hasBody := contentLen != 0
-	hdrs, err := cc.encodeHeaders(req, cs.requestedGzip, trailers, contentLen, dumps)
+	hasBody := cs.reqBodyContentLength != 0
+	hdrs, err := cc.encodeHeaders(req, cs.requestedGzip, trailers, dumps)
 	if err != nil {
 		return err
 	}
@@ -1597,22 +1289,20 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request, dumps []*dump.D
 //
 // If err (the result of writeRequest) is non-nil and the stream is not closed,
 // cleanupWriteRequest will send a reset to the peer.
-func (cs *clientStream) cleanupWriteRequest(err error) {
+func (cs *clientStream) cleanupWriteRequest(err error, keepBody bool) {
 	cc := cs.cc
-
-	if cs.ID == 0 {
-		// We were canceled before creating the stream, so return our reservation.
-		cc.decrStreamReservations()
-	}
 
 	// TODO: write h12Compare test showing whether
 	// Request.Body is closed by the Transport,
 	// and in multiple cases: server replies <=299 and >299
 	// while still writing request body
 	cc.mu.Lock()
-	mustCloseBody := false
-	if cs.reqBody != nil && cs.reqBodyClosed == nil {
-		mustCloseBody = true
+	if !cs.reservationReleased {
+		cc.decrStreamReservationsLocked()
+	}
+	draining := cs.ID == 0 && (cc.goAway != nil || cc.doNotReuse || cc.singleUse)
+	mustCloseBody := !keepBody && cs.reqBody != nil && cs.reqBodyClosed == nil
+	if mustCloseBody {
 		cs.reqBodyClosed = make(chan struct{})
 	}
 	bodyClosed := cs.reqBodyClosed
@@ -1638,23 +1328,25 @@ func (cs *clientStream) cleanupWriteRequest(err error) {
 	if err != nil {
 		cs.abortStream(err) // possibly redundant, but harmless
 		if cs.sentHeaders {
-			if se, ok := err.(StreamError); ok {
+			if se, ok := err.(wire.StreamError); ok {
 				if se.Cause != errFromPeer {
 					cc.writeStreamReset(cs.ID, se.Code, err)
 				}
 			} else {
-				cc.writeStreamReset(cs.ID, ErrCodeCancel, err)
+				cc.writeStreamReset(cs.ID, wire.ErrCodeCancel, err)
 			}
 		}
 		cs.bufPipe.CloseWithError(err) // no-op if already closed
 	} else {
 		if cs.sentHeaders && !cs.sentEndStream {
-			cc.writeStreamReset(cs.ID, ErrCodeNo, nil)
+			cc.writeStreamReset(cs.ID, wire.ErrCodeNo, nil)
 		}
 		cs.bufPipe.CloseWithError(common.ErrRequestCanceled)
 	}
 	if cs.ID != 0 {
 		cc.forgetStreamID(cs.ID)
+	} else if draining {
+		cc.closeIfIdle()
 	}
 
 	cc.wmu.Lock()
@@ -1701,12 +1393,12 @@ func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize
 		hdrs = hdrs[len(chunk):]
 		endHeaders := len(hdrs) == 0
 		if first {
-			cc.fr.WriteHeaders(HeadersFrameParam{
+			cc.fr.WriteHeaders(wire.HeadersFrameParam{
 				StreamID:      streamID,
 				BlockFragment: chunk,
 				EndStream:     endStream,
 				EndHeaders:    endHeaders,
-				Priority:      cc.t.HeaderPriority,
+				Priority:      wirePriority(cc.t.HeaderPriority),
 			})
 			first = false
 		} else {
@@ -1725,28 +1417,13 @@ var (
 	errReqBodyTooLong = errors.New("http2: request body larger than specified content length")
 )
 
-// frameScratchBufferLen returns the length of a buffer to use for
-// outgoing request bodies to read/write to/from.
-//
-// It returns max(1, min(peer's advertised max frame size,
-// Request.ContentLength+1, 512KB)).
 func (cs *clientStream) frameScratchBufferLen(maxFrameSize int) int {
-	const max = 512 << 10
-	n := int64(maxFrameSize)
-	if n > max {
-		n = max
+	n := min(maxFrameSize, 512<<10)
+	// Reserve one byte to detect extra data without overflowing Content-Length.
+	if cl := cs.reqBodyContentLength; cl >= 0 && cl < int64(n) {
+		return int(cl) + 1
 	}
-	if cl := cs.reqBodyContentLength; cl != -1 && cl+1 < n {
-		// Add an extra byte past the declared content-length to
-		// give the caller's Request.Body io.textprotoReader a chance to
-		// give us more bytes than they declared, so we can catch it
-		// early.
-		n = cl + 1
-	}
-	if n < 1 {
-		return 1
-	}
-	return int(n) // doesn't truncate; max is 512K
+	return max(1, n)
 }
 
 // Seven bufPools manage different frame sizes. This helps to avoid scenarios where long-running
@@ -1953,26 +1630,10 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 	}
 }
 
-func validateHeaders(hdrs http.Header) string {
-	for k, vv := range hdrs {
-		if !httpguts.ValidHeaderFieldName(k) {
-			return fmt.Sprintf("name %q", k)
-		}
-		for _, v := range vv {
-			if !httpguts.ValidHeaderFieldValue(v) {
-				// Don't include the value in the error,
-				// because it may be sensitive.
-				return fmt.Sprintf("value for header %q", k)
-			}
-		}
-	}
-	return ""
-}
-
 var errNilRequestURL = errors.New("http2: Request.URI is nil")
 
 // requires cc.wmu be held.
-func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64, dumps []*dump.Dumper) ([]byte, error) {
+func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, dumps []*dump.Dumper) ([]byte, error) {
 	cc.hbuf.Reset()
 	if req.URL == nil {
 		return nil, errNilRequestURL
@@ -1986,97 +1647,30 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 	// Check for any invalid headers+trailers and return an error before we
 	// potentially pollute our hpack state. (We want to be able to
 	// continue to reuse the hpack encoder for future requests)
-	if err := validateHeaders(req.Header); err != "" {
+	if err := header.Validate(req.Header); err != "" {
 		return nil, fmt.Errorf("invalid HTTP header %s", err)
 	}
-	if err := validateHeaders(req.Trailer); err != "" {
+	if err := header.Validate(req.Trailer); err != "" {
 		return nil, fmt.Errorf("invalid HTTP trailer %s", err)
 	}
 
-	enumerateHeaders := func(f func(name, value string)) {
-		fields := header.FieldWriter{Emit: f, Order: req.Header[header.PseudoHeaderOderKey]}
-		fields.Add(":authority", host)
-		method := req.Method
-		if method == "" {
-			method = http.MethodGet
-		}
-		fields.Add(":method", method)
-		if req.Method != http.MethodConnect {
-			fields.Add(":path", path)
-			fields.Add(":scheme", req.URL.Scheme)
-		}
-		fields.Flush()
-
-		fields.Order = req.Header[header.HeaderOderKey]
-		if trailers != "" {
-			fields.Add("trailer", trailers)
-		}
-
-		var didUA bool
-		for k, vv := range req.Header {
-			if header.IsExcluded(k) {
-				continue
-			}
-			switch {
-			case ascii.EqualFold(k, "user-agent"):
-				// Use only the first value. An explicit empty value suppresses the default.
-				didUA = true
-				if len(vv) == 0 || vv[0] == "" {
-					continue
-				}
-				vv = vv[:1]
-			case ascii.EqualFold(k, "cookie"):
-				// Split cookie pairs for HPACK compression (RFC 7540 §8.1.2.5).
-				var vals []string
-				for _, v := range vv {
-					for v != "" {
-						pair, rest, _ := strings.Cut(v, ";")
-						vals = append(vals, pair)
-						v = strings.TrimLeft(rest, " ")
-					}
-				}
-				fields.AddValues("cookie", vals)
-				continue
-			}
-			fields.AddValues(k, vv)
-		}
-		fields.Finish(req.Method, contentLength, addGzipHeader, didUA)
+	enumerateHeaders := func(emit func(string, string)) {
+		header.WriteRequestFields(req, host, path, trailers, addGzipHeader, 2, emit)
 	}
 
-	// Do a first pass over the headers counting bytes to ensure
-	// we don't exceed cc.peerMaxHeaderListSize. This is done as a
-	// separate pass before encoding the headers to prevent
-	// modifying the hpack state.
-	hlSize := uint64(0)
-	enumerateHeaders(func(name, value string) {
-		hf := hpack.HeaderField{Name: name, Value: value}
-		hlSize += uint64(hf.Size())
-	})
-
-	if hlSize > cc.peerMaxHeaderListSize {
-		return nil, errRequestHeaderListSize
+	// If the peer set a limit, check the complete list before modifying HPACK state.
+	if cc.peerMaxHeaderListSize != math.MaxUint64 {
+		var size uint64
+		enumerateHeaders(func(name, value string) {
+			size += uint64(len(name)) + uint64(len(value)) + 32
+		})
+		if size > cc.peerMaxHeaderListSize {
+			return nil, errRequestHeaderListSize
+		}
 	}
 
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceHeaders := traceHasWroteHeaderField(trace)
-
-	writeHeader := cc.writeHeader
-	headerDumps := []*dump.Dumper{}
-	if len(dumps) > 0 {
-		for _, dump := range dumps {
-			if dump.RequestHeader() {
-				headerDumps = append(headerDumps, dump)
-			}
-		}
-		if len(headerDumps) > 0 {
-			writeHeader = func(name, value string) {
-				for _, dump := range headerDumps {
-					dump.DumpRequestHeader([]byte(fmt.Sprintf("%s: %s\r\n", name, value)))
-				}
-				cc.writeHeader(name, value)
-			}
-		}
-	}
 
 	// Header list size is ok. Write the headers.
 	enumerateHeaders(func(name, value string) {
@@ -2086,14 +1680,16 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 			// field names have to be ASCII characters (just as in HTTP/1.x).
 			return
 		}
-		writeHeader(name, value)
+		cc.writeHeader(name, value, dumps)
 		if traceHeaders {
 			traceWroteHeaderField(trace, name, value)
 		}
 	})
 
-	for _, dump := range headerDumps {
-		dump.DumpRequestHeader([]byte("\r\n"))
+	for _, d := range dumps {
+		if d.RequestHeader() {
+			d.DumpRequestHeader([]byte("\r\n"))
+		}
 	}
 
 	return cc.hbuf.Bytes(), nil
@@ -2106,22 +1702,11 @@ func (cc *ClientConn) encodeTrailers(trailer http.Header, dumps []*dump.Dumper) 
 	hlSize := uint64(0)
 	for k, vv := range trailer {
 		for _, v := range vv {
-			hf := hpack.HeaderField{Name: k, Value: v}
-			hlSize += uint64(hf.Size())
+			hlSize += uint64(len(k)) + uint64(len(v)) + 32
 		}
 	}
 	if hlSize > cc.peerMaxHeaderListSize {
 		return nil, errRequestHeaderListSize
-	}
-
-	writeHeader := cc.writeHeader
-	if len(dumps) > 0 {
-		writeHeader = func(name, value string) {
-			for _, dump := range dumps {
-				dump.DumpRequestHeader([]byte(fmt.Sprintf("%s: %s\r\n", name, value)))
-			}
-			cc.writeHeader(name, value)
-		}
 	}
 
 	for k, vv := range trailer {
@@ -2134,14 +1719,19 @@ func (cc *ClientConn) encodeTrailers(trailer http.Header, dumps []*dump.Dumper) 
 		// Transfer-Encoding, etc.. have already been filtered at the
 		// start of RoundTrip
 		for _, v := range vv {
-			writeHeader(lowKey, v)
+			cc.writeHeader(lowKey, v, dumps)
 		}
 	}
 	return cc.hbuf.Bytes(), nil
 }
 
-func (cc *ClientConn) writeHeader(name, value string) {
-	if VerboseLogs {
+func (cc *ClientConn) writeHeader(name, value string, dumps []*dump.Dumper) {
+	for _, d := range dumps {
+		if d.RequestHeader() {
+			d.DumpRequestHeader(fmt.Appendf(nil, "%s: %s\r\n", name, value))
+		}
+	}
+	if wire.VerboseLogs {
 		log.Printf("http2: Transport encoding header %q = %q", name, value)
 	}
 	cc.henc.WriteField(hpack.HeaderField{Name: name, Value: value})
@@ -2151,9 +1741,12 @@ func (cc *ClientConn) writeHeader(name, value string) {
 func (cc *ClientConn) addStreamLocked(cs *clientStream) {
 	cs.flow.add(int32(cc.initialWindowSize))
 	cs.flow.setConnFlow(&cc.flow)
-	cs.inflow.init(transportDefaultStreamFlow)
+	cs.inflow.init(cc.streamInflow)
 	cs.ID = cc.nextStreamID
 	cc.nextStreamID += 2
+	if cc.singleUse || cc.nextStreamID > math.MaxInt32 {
+		cc.doNotReuse = true
+	}
 	cc.streams[cs.ID] = cs
 	if cs.ID == 0 {
 		panic("assigned stream ID 0")
@@ -2176,9 +1769,9 @@ func (cc *ClientConn) forgetStreamID(id uint32) {
 	// wake up RoundTrip if there is a pending request.
 	cc.cond.Broadcast()
 
-	closeOnIdle := cc.singleUse || cc.doNotReuse || cc.t.DisableKeepAlives || cc.goAway != nil
+	closeOnIdle := cc.doNotReuse || cc.t.DisableKeepAlives || cc.goAway != nil
 	if closeOnIdle && cc.streamsReserved == 0 && len(cc.streams) == 0 {
-		if VerboseLogs {
+		if wire.VerboseLogs {
 			cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, cc.nextStreamID-2)
 		}
 		cc.closed = true
@@ -2199,9 +1792,9 @@ func (cc *ClientConn) readLoop() {
 	rl := &clientConnReadLoop{cc: cc}
 	defer rl.cleanup()
 	cc.readerErr = rl.run()
-	if ce, ok := cc.readerErr.(ConnectionError); ok {
+	if ce, ok := cc.readerErr.(wire.ConnectionError); ok {
 		cc.wmu.Lock()
-		cc.fr.WriteGoAway(0, ErrCode(ce), nil)
+		cc.fr.WriteGoAway(0, wire.ErrCode(ce), nil)
 		cc.wmu.Unlock()
 	}
 }
@@ -2210,7 +1803,7 @@ func (cc *ClientConn) readLoop() {
 // TCP connection after sending a GOAWAY frame.
 type GoAwayError struct {
 	LastStreamID uint32
-	ErrCode      ErrCode
+	ErrCode      wire.ErrCode
 	DebugData    string
 }
 
@@ -2273,9 +1866,8 @@ func (cc *ClientConn) countReadFrameError(err error) {
 	if f == nil || err == nil {
 		return
 	}
-	if ce, ok := err.(ConnectionError); ok {
-		errCode := ErrCode(ce)
-		f(fmt.Sprintf("read_frame_conn_error_%s", errCode.stringToken()))
+	if ce, ok := err.(wire.ConnectionError); ok {
+		f("read_frame_conn_error_" + errorToken(wire.ErrCode(ce)))
 		return
 	}
 	if errors.Is(err, io.EOF) {
@@ -2286,7 +1878,7 @@ func (cc *ClientConn) countReadFrameError(err error) {
 		f("read_frame_unexpected_eof")
 		return
 	}
-	if errors.Is(err, errFrameTooLarge) {
+	if errors.Is(err, wire.ErrFrameTooLarge) {
 		f("read_frame_too_large")
 		return
 	}
@@ -2297,9 +1889,9 @@ func (rl *clientConnReadLoop) run() error {
 	cc := rl.cc
 	gotSettings := false
 	readIdleTimeout := cc.t.ReadIdleTimeout
-	var t timer
+	var t *time.Timer
 	if readIdleTimeout != 0 {
-		t = cc.t.afterFunc(readIdleTimeout, cc.healthCheck)
+		t = time.AfterFunc(readIdleTimeout, cc.healthCheck)
 	}
 	for {
 		f, err := cc.fr.ReadFrame()
@@ -2309,10 +1901,10 @@ func (rl *clientConnReadLoop) run() error {
 		if err != nil {
 			cc.vlogf("http2: Transport readFrame error on conn %p: (%T) %v", cc, err, err)
 		}
-		if se, ok := err.(StreamError); ok {
+		if se, ok := err.(wire.StreamError); ok {
 			if cs := rl.streamByID(se.StreamID); cs != nil {
 				if se.Cause == nil {
-					se.Cause = cc.fr.errDetail
+					se.Cause = cc.fr.ErrorDetail()
 				}
 				rl.endStreamError(cs, se)
 			}
@@ -2321,47 +1913,47 @@ func (rl *clientConnReadLoop) run() error {
 			cc.countReadFrameError(err)
 			return err
 		}
-		if VerboseLogs {
-			cc.vlogf("http2: Transport received %s", summarizeFrame(f))
+		if wire.VerboseLogs {
+			cc.vlogf("http2: Transport received %s", f.Header())
 		}
 		if !gotSettings {
-			if _, ok := f.(*SettingsFrame); !ok {
+			if _, ok := f.(*wire.SettingsFrame); !ok {
 				cc.logf("protocol error: received %T before a SETTINGS frame", f)
-				return ConnectionError(ErrCodeProtocol)
+				return wire.ConnectionError(wire.ErrCodeProtocol)
 			}
 			gotSettings = true
 		}
 
 		switch f := f.(type) {
-		case *MetaHeadersFrame:
+		case *wire.MetaHeadersFrame:
 			err = rl.processHeaders(f)
-		case *DataFrame:
+		case *wire.DataFrame:
 			err = rl.processData(f)
-		case *GoAwayFrame:
+		case *wire.GoAwayFrame:
 			err = rl.processGoAway(f)
-		case *RSTStreamFrame:
+		case *wire.RSTStreamFrame:
 			err = rl.processResetStream(f)
-		case *SettingsFrame:
+		case *wire.SettingsFrame:
 			err = rl.processSettings(f)
-		case *PushPromiseFrame:
+		case *wire.PushPromiseFrame:
 			err = rl.processPushPromise(f)
-		case *WindowUpdateFrame:
+		case *wire.WindowUpdateFrame:
 			err = rl.processWindowUpdate(f)
-		case *PingFrame:
+		case *wire.PingFrame:
 			err = rl.processPing(f)
 		default:
 			cc.logf("Transport: unhandled response frame type %T", f)
 		}
 		if err != nil {
-			if VerboseLogs {
-				cc.vlogf("http2: Transport conn %p received error from processing frame %v: %v", cc, summarizeFrame(f), err)
+			if wire.VerboseLogs {
+				cc.vlogf("http2: Transport conn %p received error from processing frame %v: %v", cc, f.Header(), err)
 			}
 			return err
 		}
 	}
 }
 
-func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
+func (rl *clientConnReadLoop) processHeaders(f *wire.MetaHeadersFrame) error {
 	cs := rl.streamByID(f.StreamID)
 	if cs == nil {
 		// We'd get here if we canceled a request while the
@@ -2369,10 +1961,16 @@ func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
 		// was just something we canceled, ignore it.
 		return nil
 	}
+	if ds := dump.GetResponseHeaderDumpers(cs.ctx, rl.cc.t.Dump); ds.ShouldDump() {
+		for _, field := range f.Fields {
+			ds.DumpResponseHeader([]byte(field.Name + ": " + field.Value + "\r\n"))
+		}
+		ds.DumpResponseHeader([]byte("\r\n"))
+	}
 	if cs.readClosed {
-		rl.endStreamError(cs, StreamError{
+		rl.endStreamError(cs, wire.StreamError{
 			StreamID: f.StreamID,
-			Code:     ErrCodeProtocol,
+			Code:     wire.ErrCodeProtocol,
 			Cause:    errors.New("protocol error: headers after END_STREAM"),
 		})
 		return nil
@@ -2395,13 +1993,13 @@ func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
 
 	res, err := rl.handleResponse(cs, f)
 	if err != nil {
-		if _, ok := err.(ConnectionError); ok {
+		if _, ok := err.(wire.ConnectionError); ok {
 			return err
 		}
 		// Any other error type is a stream error.
-		rl.endStreamError(cs, StreamError{
+		rl.endStreamError(cs, wire.StreamError{
 			StreamID: f.StreamID,
-			Code:     ErrCodeProtocol,
+			Code:     wire.ErrCodeProtocol,
 			Cause:    err,
 		})
 		return nil // return nil from process* funcs to keep conn alive
@@ -2419,13 +2017,13 @@ func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
 	return nil
 }
 
-// may return error types nil, or ConnectionError. Any other error value
-// is a StreamError of type ErrCodeProtocol. The returned error in that case
+// may return error types nil, or wire.ConnectionError. Any other error value
+// is a wire.StreamError of type wire.ErrCodeProtocol. The returned error in that case
 // is the detail.
 //
 // As a special case, handleResponse may return (nil, nil) to skip the
 // frame (currently only used for 1xx responses).
-func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFrame) (*http.Response, error) {
+func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *wire.MetaHeadersFrame) (*http.Response, error) {
 	if f.Truncated {
 		return nil, errResponseHeaderListSize
 	}
@@ -2434,18 +2032,18 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 	if status == "" {
 		return nil, errors.New("malformed response from server: missing status pseudo header")
 	}
-	statusCode, err := strconv.Atoi(status)
+	statusCode, err := header.ResponseStatus(status)
 	if err != nil {
-		return nil, errors.New("malformed response from server: malformed non-numeric status pseudo header")
+		return nil, err
 	}
 
 	regularFields := f.RegularFields()
 	strs := make([]string, len(regularFields))
-	header := make(http.Header, len(regularFields))
+	headers := make(http.Header, len(regularFields))
 	res := &http.Response{
 		Proto:      "HTTP/2.0",
 		ProtoMajor: 2,
-		Header:     header,
+		Header:     headers,
 		StatusCode: statusCode,
 		Status:     status + " " + http.StatusText(statusCode),
 	}
@@ -2463,7 +2061,7 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 				}
 			}
 		} else {
-			vv := header[key]
+			vv := headers[key]
 			if vv == nil && len(strs) > 0 {
 				// More than likely this will be a single-element key.
 				// Most headers aren't multi-valued.
@@ -2471,9 +2069,9 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 				// won't extend the slice into the other strings.
 				vv, strs = strs[:1:1], strs[1:]
 				vv[0] = hf.Value
-				header[key] = vv
+				headers[key] = vv
 			} else {
-				header[key] = append(vv, hf.Value)
+				headers[key] = append(vv, hf.Value)
 			}
 		}
 	}
@@ -2487,8 +2085,8 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		if cs.num1xx > max1xxResponses {
 			return nil, errors.New("http2: too many 1xx informational responses")
 		}
-		if fn := cs.get1xxTraceFunc(); fn != nil {
-			if err := fn(statusCode, textproto.MIMEHeader(header)); err != nil {
+		if fn := traceGot1xxResponseFunc(cs.trace); fn != nil {
+			if err := fn(statusCode, textproto.MIMEHeader(headers)); err != nil {
 				return nil, err
 			}
 		}
@@ -2503,22 +2101,16 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		return nil, nil
 	}
 
-	res.ContentLength = -1
-	if clens := res.Header["Content-Length"]; len(clens) == 1 {
-		if cl, err := strconv.ParseUint(clens[0], 10, 63); err == nil {
-			res.ContentLength = int64(cl)
-		} else {
-			// TODO: care? unlike http/1, it won't mess up our framing, so it's
-			// more safe smuggling-wise to ignore.
-		}
-	} else if len(clens) > 1 {
-		// TODO: care? unlike http/1, it won't mess up our framing, so it's
-		// more safe smuggling-wise to ignore.
-	} else if f.StreamEnded() && !cs.isHead {
+	res.ContentLength, err = header.ResponseLength(headers)
+	if err != nil {
+		return nil, err
+	}
+	if res.ContentLength < 0 && f.StreamEnded() && !cs.isHead {
 		res.ContentLength = 0
 	}
 
-	if cs.isHead {
+	if cs.isHead || statusCode == http.StatusNoContent || statusCode == http.StatusNotModified {
+		cs.isHead = true
 		res.Body = noBody
 		return res, nil
 	}
@@ -2536,41 +2128,26 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 	cs.bytesRemain = res.ContentLength
 	res.Body = transportResponseBody{cs}
 
-	if cs.requestedGzip && ascii.EqualFold(res.Header.Get("Content-Encoding"), "gzip") {
-		res.Header.Del("Content-Encoding")
-		res.Header.Del("Content-Length")
-		res.ContentLength = -1
-		res.Body = compress.NewGzipReader(res.Body)
-		res.Uncompressed = true
-	} else if cs.cc.t.AutoDecompression {
-		contentEncoding := res.Header.Get("Content-Encoding")
-		if contentEncoding != "" {
-			res.Header.Del("Content-Encoding")
-			res.Header.Del("Content-Length")
-			res.ContentLength = -1
-			res.Uncompressed = true
-			res.Body = compress.NewCompressReader(res.Body, contentEncoding)
-		}
-	}
+	compress.Decompress(res, cs.requestedGzip, cs.cc.t.AutoDecompression)
 
 	return res, nil
 }
 
-func (rl *clientConnReadLoop) processTrailers(cs *clientStream, f *MetaHeadersFrame) error {
+func (rl *clientConnReadLoop) processTrailers(cs *clientStream, f *wire.MetaHeadersFrame) error {
 	if cs.pastTrailers {
 		// Too many HEADERS frames for this stream.
-		return ConnectionError(ErrCodeProtocol)
+		return wire.ConnectionError(wire.ErrCodeProtocol)
 	}
 	cs.pastTrailers = true
 	if !f.StreamEnded() {
 		// We expect that any headers for trailers also
 		// has END_STREAM.
-		return ConnectionError(ErrCodeProtocol)
+		return wire.ConnectionError(wire.ErrCodeProtocol)
 	}
 	if len(f.PseudoFields()) > 0 {
 		// No pseudo header fields are defined for trailers.
-		// TODO: ConnectionError might be overly harsh? Check.
-		return ConnectionError(ErrCodeProtocol)
+		// TODO: wire.ConnectionError might be overly harsh? Check.
+		return wire.ConnectionError(wire.ErrCodeProtocol)
 	}
 
 	trailer := make(http.Header)
@@ -2682,7 +2259,7 @@ func (b transportResponseBody) Close() error {
 	return nil
 }
 
-func (rl *clientConnReadLoop) processData(f *DataFrame) error {
+func (rl *clientConnReadLoop) processData(f *wire.DataFrame) error {
 	cc := rl.cc
 	cs := rl.streamByID(f.StreamID)
 	data := f.Data()
@@ -2693,7 +2270,7 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		if f.StreamID >= neverSent {
 			// We never asked for this.
 			cc.logf("http2: Transport received unsolicited DATA frame; closing connection")
-			return ConnectionError(ErrCodeProtocol)
+			return wire.ConnectionError(wire.ErrCodeProtocol)
 		}
 		// We probably did ask for this, but canceled. Just ignore it.
 		// TODO: be stricter here? only silently ignore things which
@@ -2707,7 +2284,7 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			connAdd := cc.inflow.add(int(f.Length))
 			cc.mu.Unlock()
 			if !ok {
-				return ConnectionError(ErrCodeFlowControl)
+				return wire.ConnectionError(wire.ErrCodeFlowControl)
 			}
 			if connAdd > 0 {
 				cc.wmu.Lock()
@@ -2720,26 +2297,26 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 	}
 	if cs.readClosed {
 		cc.logf("protocol error: received DATA after END_STREAM")
-		rl.endStreamError(cs, StreamError{
+		rl.endStreamError(cs, wire.StreamError{
 			StreamID: f.StreamID,
-			Code:     ErrCodeProtocol,
+			Code:     wire.ErrCodeProtocol,
 		})
 		return nil
 	}
 	if !cs.pastHeaders {
 		cc.logf("protocol error: received DATA before a HEADERS frame")
-		rl.endStreamError(cs, StreamError{
+		rl.endStreamError(cs, wire.StreamError{
 			StreamID: f.StreamID,
-			Code:     ErrCodeProtocol,
+			Code:     wire.ErrCodeProtocol,
 		})
 		return nil
 	}
 	if f.Length > 0 {
 		if cs.isHead && len(data) > 0 {
 			cc.logf("protocol error: received DATA on a HEAD request")
-			rl.endStreamError(cs, StreamError{
+			rl.endStreamError(cs, wire.StreamError{
 				StreamID: f.StreamID,
-				Code:     ErrCodeProtocol,
+				Code:     wire.ErrCodeProtocol,
 			})
 			return nil
 		}
@@ -2747,7 +2324,7 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		cc.mu.Lock()
 		if !takeInflows(&cc.inflow, &cs.inflow, f.Length) {
 			cc.mu.Unlock()
-			return ConnectionError(ErrCodeFlowControl)
+			return wire.ConnectionError(wire.ErrCodeFlowControl)
 		}
 		// Return any padded flow control now, since we won't
 		// refund it later on body reads.
@@ -2839,21 +2416,22 @@ func (cs *clientStream) copyTrailers() {
 	}
 }
 
-func (rl *clientConnReadLoop) processGoAway(f *GoAwayFrame) error {
+func (rl *clientConnReadLoop) processGoAway(f *wire.GoAwayFrame) error {
 	cc := rl.cc
 	cc.t.connPool().MarkDead(cc)
 	if f.ErrCode != 0 {
 		// TODO: deal with GOAWAY more. particularly the error code
 		cc.vlogf("transport got GOAWAY with error code = %v", f.ErrCode)
 		if fn := cc.t.CountError; fn != nil {
-			fn("recv_goaway_" + f.ErrCode.stringToken())
+			fn("recv_goaway_" + errorToken(f.ErrCode))
 		}
 	}
 	cc.setGoAway(f)
+	cc.closeIfIdle()
 	return nil
 }
 
-func (rl *clientConnReadLoop) processSettings(f *SettingsFrame) error {
+func (rl *clientConnReadLoop) processSettings(f *wire.SettingsFrame) error {
 	cc := rl.cc
 	// Locking both mu and wmu here allows frame encoding to read settings with only wmu held.
 	// Acquiring wmu when f.IsAck() is unnecessary, but convenient and mostly harmless.
@@ -2870,7 +2448,7 @@ func (rl *clientConnReadLoop) processSettings(f *SettingsFrame) error {
 	return nil
 }
 
-func (rl *clientConnReadLoop) processSettingsNoWrite(f *SettingsFrame) error {
+func (rl *clientConnReadLoop) processSettingsNoWrite(f *wire.SettingsFrame) error {
 	cc := rl.cc
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
@@ -2880,34 +2458,31 @@ func (rl *clientConnReadLoop) processSettingsNoWrite(f *SettingsFrame) error {
 			cc.wantSettingsAck = false
 			return nil
 		}
-		return ConnectionError(ErrCodeProtocol)
+		return wire.ConnectionError(wire.ErrCodeProtocol)
 	}
 
 	var seenMaxConcurrentStreams bool
-	err := f.ForeachSetting(func(s http2.Setting) error {
+	err := f.ForeachSetting(func(s wire.Setting) error {
+		if err := s.Valid(); err != nil {
+			return err
+		}
 		switch s.ID {
-		case http2.SettingMaxFrameSize:
+		case wire.SettingMaxFrameSize:
 			cc.maxFrameSize = s.Val
-		case http2.SettingMaxConcurrentStreams:
+		case wire.SettingMaxConcurrentStreams:
 			cc.maxConcurrentStreams = s.Val
 			seenMaxConcurrentStreams = true
-		case http2.SettingMaxHeaderListSize:
+		case wire.SettingMaxHeaderListSize:
 			cc.peerMaxHeaderListSize = uint64(s.Val)
-		case http2.SettingInitialWindowSize:
-			// Values above the maximum flow-control
-			// window size of 2^31-1 MUST be treated as a
-			// connection error (Section 5.4.1) of type
-			// FLOW_CONTROL_ERROR.
-			if s.Val > math.MaxInt32 {
-				return ConnectionError(ErrCodeFlowControl)
-			}
-
+		case wire.SettingInitialWindowSize:
 			// Adjust flow control of currently-open
 			// frames by the difference of the old initial
 			// window size and this one.
 			delta := int32(s.Val) - int32(cc.initialWindowSize)
 			for _, cs := range cc.streams {
-				cs.flow.add(delta)
+				if !cs.flow.add(delta) {
+					return wire.ConnectionError(wire.ErrCodeFlowControl)
+				}
 			}
 			cc.cond.Broadcast()
 
@@ -2936,7 +2511,7 @@ func (rl *clientConnReadLoop) processSettingsNoWrite(f *SettingsFrame) error {
 	return nil
 }
 
-func (rl *clientConnReadLoop) processWindowUpdate(f *WindowUpdateFrame) error {
+func (rl *clientConnReadLoop) processWindowUpdate(f *wire.WindowUpdateFrame) error {
 	cc := rl.cc
 	cs := rl.streamByID(f.StreamID)
 	if f.StreamID != 0 && cs == nil {
@@ -2953,32 +2528,31 @@ func (rl *clientConnReadLoop) processWindowUpdate(f *WindowUpdateFrame) error {
 	if !fl.add(int32(f.Increment)) {
 		// For stream, the sender sends RST_STREAM with an error code of FLOW_CONTROL_ERROR
 		if cs != nil {
-			rl.endStreamError(cs, StreamError{
+			rl.endStreamError(cs, wire.StreamError{
 				StreamID: f.StreamID,
-				Code:     ErrCodeFlowControl,
+				Code:     wire.ErrCodeFlowControl,
 			})
 			return nil
 		}
 
-		return ConnectionError(ErrCodeFlowControl)
+		return wire.ConnectionError(wire.ErrCodeFlowControl)
 	}
 	cc.cond.Broadcast()
 	return nil
 }
 
-func (rl *clientConnReadLoop) processResetStream(f *RSTStreamFrame) error {
+func (rl *clientConnReadLoop) processResetStream(f *wire.RSTStreamFrame) error {
 	cs := rl.streamByID(f.StreamID)
 	if cs == nil {
 		// TODO: return error if server tries to RST_STREAM an idle stream
 		return nil
 	}
-	serr := streamError(cs.ID, f.ErrCode)
-	serr.Cause = errFromPeer
-	if f.ErrCode == ErrCodeProtocol {
+	serr := wire.StreamError{StreamID: cs.ID, Code: f.ErrCode, Cause: errFromPeer}
+	if f.ErrCode == wire.ErrCodeProtocol {
 		rl.cc.SetDoNotReuse()
 	}
 	if fn := cs.cc.t.CountError; fn != nil {
-		fn("recv_rststream_" + f.ErrCode.stringToken())
+		fn("recv_rststream_" + errorToken(f.ErrCode))
 	}
 	cs.abortStream(serr)
 
@@ -3031,7 +2605,7 @@ func (cc *ClientConn) Ping(ctx context.Context) error {
 	}
 }
 
-func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
+func (rl *clientConnReadLoop) processPing(f *wire.PingFrame) error {
 	if f.IsAck() {
 		cc := rl.cc
 		cc.mu.Lock()
@@ -3052,7 +2626,7 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 	return cc.bw.Flush()
 }
 
-func (rl *clientConnReadLoop) processPushPromise(f *PushPromiseFrame) error {
+func (rl *clientConnReadLoop) processPushPromise(f *wire.PushPromiseFrame) error {
 	// We told the peer we don't want them.
 	// Spec says:
 	// "PUSH_PROMISE MUST NOT be sent if the SETTINGS_ENABLE_PUSH
@@ -3060,10 +2634,10 @@ func (rl *clientConnReadLoop) processPushPromise(f *PushPromiseFrame) error {
 	// has set this setting and has received acknowledgement MUST
 	// treat the receipt of a PUSH_PROMISE frame as a connection
 	// error (Section 5.4.1) of type PROTOCOL_ERROR."
-	return ConnectionError(ErrCodeProtocol)
+	return wire.ConnectionError(wire.ErrCodeProtocol)
 }
 
-func (cc *ClientConn) writeStreamReset(streamID uint32, code ErrCode, err error) {
+func (cc *ClientConn) writeStreamReset(streamID uint32, code wire.ErrCode, err error) {
 	// TODO: map err to more interesting error codes, once the
 	// HTTP community comes up with some. But currently for
 	// RST_STREAM there's no equivalent to GOAWAY frame's debug
@@ -3088,7 +2662,7 @@ func (cc *ClientConn) vlogf(format string, args ...any) {
 }
 
 func (t *Transport) vlogf(format string, args ...any) {
-	if VerboseLogs {
+	if wire.VerboseLogs {
 		t.logf(format, args...)
 	}
 }
@@ -3097,27 +2671,13 @@ func (t *Transport) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-var noBody io.ReadCloser = noBodyReader{}
-
-type noBodyReader struct{}
-
-func (noBodyReader) Close() error             { return nil }
-func (noBodyReader) Read([]byte) (int, error) { return 0, io.EOF }
+var noBody io.ReadCloser = http.NoBody
 
 type missingBody struct{}
 
 func (missingBody) Close() error { return nil }
 
 func (missingBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
-
-func strSliceContains(ss []string, s string) bool {
-	for _, v := range ss {
-		if v == s {
-			return true
-		}
-	}
-	return false
-}
 
 // isConnectionCloseRequest reports whether req should use its own
 // connection for a single request and then close the connection.

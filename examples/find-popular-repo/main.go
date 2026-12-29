@@ -88,12 +88,8 @@ func findTheMostPopularRepo(username string) (repo string, star int, err error) 
 				popularRepo = *repo
 			}
 		}
-		if len(repo) == 100 { // Try Next page
-			continue
+		if len(repos) < 100 {
+			return popularRepo.Name, popularRepo.Star, nil
 		}
-		// All repos have been traversed, return the final result
-		repo = popularRepo.Name
-		star = popularRepo.Star
-		return
 	}
 }

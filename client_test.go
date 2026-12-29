@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jwwsjlm/req/v3/internal/header"
@@ -1335,6 +1336,46 @@ func TestCloneHTTP3AltSvcFailuresConcurrent(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestHistoricalAltSvcDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, cooldown := range []time.Duration{-1, time.Minute} {
+			tr := C().Transport.SetHTTP3AltSvcFailureCooldown(cooldown)
+			tr.EnableHTTP3()
+			defer tr.t3.Close()
+			var dials []string
+			tr.t3.Dial = func(_ context.Context, addr string, _ *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+				if cfg == nil {
+					t.Error("dial without initialized QUIC config")
+				}
+				dials = append(dials, addr)
+				return nil, errors.New("unavailable")
+			}
+			req := httptest.NewRequest("GET", "https://example.test/page", nil)
+			const key = "https://example.test:443"
+			for round := 1; round <= 2; round++ {
+				var wg sync.WaitGroup
+				for range 8 {
+					wg.Go(func() {
+						tr.handleAltSvc(req, `h3=":443", h3=":444"`)
+						tr.checkAltSvc(req)
+					})
+				}
+				wg.Wait()
+				synctest.Wait()
+				if tr.pendingAltSvcs[key] != nil || tr.isHTTP3AltSvcCoolingDown(key) != (cooldown > 0) || len(dials) < 2*round {
+					t.Fatalf("cooldown=%s round=%d pending=%v dials=%v", cooldown, round, tr.pendingAltSvcs[key], dials)
+				}
+				for i, addr := range dials {
+					if addr != fmt.Sprintf("example.test:%d", 443+i%2) {
+						t.Fatalf("dial order %v", dials)
+					}
+				}
+				time.Sleep(time.Minute)
+			}
+		}
+	})
 }
 
 func TestHTTP3QUICPerformanceProfile(t *testing.T) {

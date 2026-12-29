@@ -18,34 +18,32 @@ func IsXMLType(ct string) bool {
 
 // GetPointer return the pointer of the interface.
 func GetPointer(v any) any {
-	t := reflect.TypeOf(v)
-	if t.Kind() == reflect.Ptr {
-		if tt := t.Elem(); tt.Kind() == reflect.Ptr { // pointer of pointer
-			if tt.Elem().Kind() == reflect.Ptr {
-				panic("pointer of pointer of pointer is not supported")
-			}
-			el := reflect.ValueOf(v).Elem()
-			if el.IsZero() {
-				vv := reflect.New(tt.Elem())
-				el.Set(vv)
-				return vv.Interface()
-			} else {
-				return el.Interface()
-			}
-		} else {
-			if reflect.ValueOf(v).IsZero() {
-				vv := reflect.New(t.Elem())
-				return vv.Interface()
-			}
-			return v
+	p := reflect.ValueOf(v)
+	if p.Kind() != reflect.Pointer {
+		return reflect.New(p.Type()).Interface()
+	}
+	if p.IsNil() {
+		p = reflect.New(p.Type().Elem())
+	}
+	if p.Elem().Kind() == reflect.Pointer {
+		p = p.Elem()
+		if p.Type().Elem().Kind() == reflect.Pointer {
+			panic("pointer of pointer of pointer is not supported")
+		}
+		if p.IsNil() {
+			p.Set(reflect.New(p.Type().Elem()))
 		}
 	}
-	return reflect.New(t).Interface()
+	return p.Interface()
 }
 
 // GetType return the underlying type.
 func GetType(v any) reflect.Type {
-	return reflect.Indirect(reflect.ValueOf(v)).Type()
+	t := reflect.TypeOf(v)
+	if t.Kind() == reflect.Pointer {
+		return t.Elem()
+	}
+	return t
 }
 
 // IsStringEmpty method tells whether given string is empty or not

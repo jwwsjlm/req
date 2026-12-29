@@ -5,6 +5,7 @@
 package header
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,6 +18,84 @@ import (
 // ValidMethod checks the token grammar shared by methods and header names.
 func ValidMethod(method string) bool {
 	return httpguts.ValidHeaderFieldName(method)
+}
+
+// ContentLength treats a non-empty reader with length zero as an unknown length.
+func ContentLength(req *http.Request) int64 {
+	if req.Body == nil || req.Body == http.NoBody {
+		return 0
+	}
+	if req.ContentLength != 0 {
+		return req.ContentLength
+	}
+	return -1
+}
+
+// Validate reports the field name without disclosing the value.
+func Validate(hdrs http.Header) string {
+	for k, vv := range hdrs {
+		if !httpguts.ValidHeaderFieldName(k) {
+			return fmt.Sprintf("field name %q", k)
+		}
+		for _, v := range vv {
+			if !httpguts.ValidHeaderFieldValue(v) {
+				return fmt.Sprintf("field value for %q", k)
+			}
+		}
+	}
+	return ""
+}
+
+func WriteRequestFields(req *http.Request, host, path, trailers string, gzip bool, major int, emit func(string, string)) {
+	fields := FieldWriter{Emit: emit, Order: req.Header[PseudoHeaderOderKey]}
+	fields.Add(":authority", host)
+	fields.Add(":method", cmp.Or(req.Method, http.MethodGet))
+	if path != "" {
+		fields.Add(":path", path)
+		fields.Add(":scheme", req.URL.Scheme)
+		if req.Method == http.MethodConnect {
+			fields.Add(":protocol", req.Proto)
+		}
+	}
+	fields.Flush()
+	fields.Order = req.Header[HeaderOderKey]
+	if trailers != "" {
+		fields.Add("trailer", trailers)
+	}
+	var didUA bool
+	for k, vv := range req.Header {
+		if IsExcluded(k) {
+			continue
+		}
+		switch {
+		case strings.EqualFold(k, "user-agent"):
+			didUA = true
+			if len(vv) == 0 || vv[0] == "" {
+				continue
+			}
+			vv = vv[:1]
+		case major == 2 && strings.EqualFold(k, "cookie"):
+			// HPACK splits cookie pairs but keeps them at one ordering position.
+			var vals []string
+			for _, v := range vv {
+				for v != "" {
+					pair, rest, _ := strings.Cut(v, ";")
+					vals = append(vals, pair)
+					v = strings.TrimLeft(rest, " ")
+				}
+			}
+			fields.AddValues("cookie", vals)
+			continue
+		}
+		if major == 2 {
+			fields.AddValues(k, vv)
+		} else {
+			for _, v := range vv {
+				fields.Add(k, v)
+			}
+		}
+	}
+	fields.Finish(req.Method, ContentLength(req), gzip, didUA)
 }
 
 // RequestTarget resolves :authority and :path before the encoder is modified.

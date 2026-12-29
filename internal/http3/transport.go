@@ -10,13 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/url"
 	"sync"
 	"sync/atomic"
 
-	"golang.org/x/net/http/httpguts"
-
 	reqheader "github.com/jwwsjlm/req/v3/internal/header"
+	"github.com/jwwsjlm/req/v3/internal/netutil"
 	"github.com/jwwsjlm/req/v3/internal/transport"
 	"github.com/quic-go/quic-go"
 )
@@ -38,18 +36,12 @@ type RoundTripOpt struct {
 	OnlyCachedConn bool
 }
 
-type clientConn interface {
-	OpenRequestStream(context.Context) (*RequestStream, error)
-	RoundTrip(*http.Request) (*http.Response, error)
-	handleUnidirectionalStream(*quic.ReceiveStream)
-}
-
 type roundTripperWithCount struct {
 	cancel     context.CancelFunc
 	dialing    chan struct{} // closed as soon as quic.Dial(Early) returned
 	dialErr    error
 	conn       *quic.Conn
-	clientConn clientConn
+	clientConn *ClientConn
 
 	useCount atomic.Int64
 }
@@ -76,8 +68,7 @@ type Transport struct {
 
 	// Dial specifies an optional dial function for creating QUIC
 	// connections for requests.
-	// If Dial is nil, a UDPConn will be created at the first request
-	// and will be reused for subsequent connections to other servers.
+	// If Dial is nil each pooled QUIC connection owns its UDP socket.
 	Dial func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error)
 
 	// Resolver optionally resolves hostnames before QUIC dialing.
@@ -99,13 +90,6 @@ type Transport struct {
 	// Zero means to use a default limit.
 	MaxResponseHeaderBytes int
 
-	// DisableCompression, if true, prevents the Transport from requesting compression with an
-	// "Accept-Encoding: gzip" request header when the Request contains no existing Accept-Encoding value.
-	// If the Transport requests gzip on its own and gets a gzipped response, it's transparently
-	// decoded in the Response.Body.
-	// However, if the user explicitly requested gzip it is not automatically uncompressed.
-	DisableCompression bool
-
 	Logger *slog.Logger
 
 	mutex sync.Mutex
@@ -113,11 +97,8 @@ type Transport struct {
 	initOnce sync.Once
 	initErr  error
 
-	newClientConn func(*quic.Conn) clientConn
-
-	clients   map[string]*roundTripperWithCount
-	transport *quic.Transport
-	closed    bool
+	clients map[string]*roundTripperWithCount
+	closed  atomic.Bool
 }
 
 var (
@@ -133,19 +114,15 @@ var (
 )
 
 func (t *Transport) init() error {
-	if t.newClientConn == nil {
-		t.newClientConn = func(conn *quic.Conn) clientConn {
-			return newClientConn(
-				t.Options,
-				conn,
-				t.EnableDatagrams,
-				t.EnableExtendedConnect,
-				t.AdditionalSettings,
-				t.MaxResponseHeaderBytes,
-				t.DisableCompression,
-				t.Logger,
-			)
-		}
+	t.initOnce.Do(func() { t.initErr = t.initTransport() })
+	return t.initErr
+}
+
+func (t *Transport) initTransport() error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.closed.Load() {
+		return ErrTransportClosed
 	}
 	if t.QUICConfig == nil {
 		t.QUICConfig = defaultQuicConfig.Clone()
@@ -164,139 +141,102 @@ func (t *Transport) init() error {
 	if t.QUICConfig.MaxIncomingStreams == 0 {
 		t.QUICConfig.MaxIncomingStreams = -1 // don't allow any bidirectional streams
 	}
-	if t.Dial == nil {
-		udpConn, err := net.ListenUDP("udp", nil)
-		if err != nil {
-			return err
-		}
-		t.transport = &quic.Transport{Conn: udpConn}
-	}
 	return nil
 }
 
 // RoundTripOpt is like RoundTrip, but takes options.
 func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
-	rsp, err := t.roundTripOpt(req, opt)
-	if err != nil {
+	if err := t.validateRequest(req); err != nil {
 		if req.Body != nil {
 			req.Body.Close()
 		}
 		return nil, err
 	}
-	return rsp, nil
-}
-
-func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
-	t.initOnce.Do(func() { t.initErr = t.init() })
-	if t.initErr != nil {
-		return nil, t.initErr
-	}
-
-	if req.URL == nil {
-		return nil, errors.New("http3: nil Request.URL")
-	}
-	if req.URL.Scheme != "https" {
-		return nil, fmt.Errorf("http3: unsupported protocol scheme: %s", req.URL.Scheme)
-	}
-	if req.URL.Host == "" {
-		return nil, errors.New("http3: no Host in request URL")
-	}
-	if req.Header == nil {
-		return nil, errors.New("http3: nil Request.Header")
-	}
-	if req.Method != "" && !reqheader.ValidMethod(req.Method) {
-		return nil, fmt.Errorf("http3: invalid method %q", req.Method)
-	}
-	for k, vv := range req.Header {
-		if !httpguts.ValidHeaderFieldName(k) {
-			return nil, fmt.Errorf("http3: invalid http header field name %q", k)
-		}
-		for _, v := range vv {
-			if !httpguts.ValidHeaderFieldValue(v) {
-				return nil, fmt.Errorf("http3: invalid http header field value %q for key %v", v, k)
-			}
-		}
-	}
 	return t.doRoundTripOpt(req, opt, false)
 }
 
+func (t *Transport) validateRequest(req *http.Request) error {
+	if err := t.init(); err != nil {
+		return err
+	}
+
+	if req.URL == nil {
+		return errors.New("http3: nil Request.URL")
+	}
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("http3: unsupported protocol scheme: %s", req.URL.Scheme)
+	}
+	if req.URL.Host == "" {
+		return errors.New("http3: no Host in request URL")
+	}
+	if req.Header == nil {
+		return errors.New("http3: nil Request.Header")
+	}
+	if req.Method != "" && !reqheader.ValidMethod(req.Method) {
+		return fmt.Errorf("http3: invalid method %q", req.Method)
+	}
+	if err := reqheader.Validate(req.Header); err != "" {
+		return fmt.Errorf("http3: invalid http header %s", err)
+	}
+	return nil
+}
+
 func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetried bool) (*http.Response, error) {
-	hostname := authorityAddr(hostnameFromURL(req.URL))
+	hostname := netutil.AuthorityAddr("https", req.URL.Host)
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceGetConn(trace, hostname)
 	cl, isReused, err := t.getClient(req.Context(), hostname, opt.OnlyCachedConn)
-	if err != ErrNoCachedConn {
-		if debugf := t.Debugf; debugf != nil {
-			debugf("HTTP/3 %s %s", req.Method, req.URL.String())
-		}
+	if err != ErrNoCachedConn && t.Options != nil && t.Debugf != nil {
+		t.Debugf("HTTP/3 %s %s", req.Method, req.URL.String())
 	}
 	if err != nil {
+		// A cache miss leaves an untouched body for the next protocol.
+		if err != ErrNoCachedConn && req.Body != nil {
+			req.Body.Close()
+		}
 		return nil, err
 	}
 
-	select {
-	case <-cl.dialing:
-	case <-req.Context().Done():
-		return nil, context.Cause(req.Context())
-	}
-
-	if cl.dialErr != nil {
-		t.removeClient(hostname)
-		return nil, cl.dialErr
-	}
-	defer cl.useCount.Add(-1)
 	traceGotConn(trace, cl.conn, isReused)
-	rsp, err := cl.clientConn.RoundTrip(req)
-	if err != nil {
-		// request aborted due to context cancellation
-		select {
-		case <-req.Context().Done():
-			return nil, err
-		default:
-		}
-		if isRetried {
-			return nil, err
-		}
-
-		t.removeClient(hostname)
-		req, err = canRetryRequest(err, req)
-		if err != nil {
-			return nil, err
-		}
-		return t.doRoundTripOpt(req, opt, true)
+	closeBody := requestCloser(req)
+	rsp, err := cl.clientConn.roundTrip(req, closeBody)
+	t.release(cl)
+	if err == nil {
+		return rsp, nil
 	}
-	return rsp, nil
-}
-
-func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
-	// error occurred while opening the stream, we can be sure that the request wasn't sent out
+	if cl.conn.Context().Err() != nil || errors.Is(err, errGoAway) {
+		t.removeClient(hostname, cl)
+	}
+	if isRetried || req.Context().Err() != nil {
+		closeBody()
+		return nil, err
+	}
 	var connErr *errConnUnusable
 	if errors.As(err, &connErr) {
-		return req, nil
+		// Opening the stream failed before the original body was used.
+		return t.doRoundTripOpt(req, opt, true)
 	}
-
-	// If the request stream is reset, we can only be sure that the request wasn't processed
-	// if the error code is H3_REQUEST_REJECTED.
+	closeBody()
 	var e *Error
 	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
 		return nil, err
 	}
-	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
 	if req.Body == nil || req.Body == http.NoBody {
-		return req, nil
+		return t.doRoundTripOpt(req, opt, true)
 	}
-	// if the request body can be reset back to its original state via req.GetBody, do that
-	if req.GetBody != nil {
-		newBody, err := req.GetBody()
-		if err != nil {
-			return nil, err
-		}
-		reqCopy := *req
-		reqCopy.Body = newBody
-		req = &reqCopy
-		return &reqCopy, nil
+	if req.GetBody == nil {
+		return nil, fmt.Errorf("http3: Transport: cannot retry err [%w] after Request.Body was written; define Request.GetBody to avoid this error", err)
 	}
-	return nil, fmt.Errorf("http3: Transport: cannot retry err [%w] after Request.Body was written; define Request.GetBody to avoid this error", err)
+	replay := *req
+	replay.Body, err = req.GetBody()
+	if err != nil {
+		return nil, err
+	}
+	rsp, err = t.doRoundTripOpt(&replay, opt, true)
+	if err == ErrNoCachedConn && replay.Body != nil {
+		replay.Body.Close() // Only the original body belongs to the caller on a miss.
+	}
+	return rsp, err
 }
 
 // RoundTrip does a round trip.
@@ -311,18 +251,40 @@ func (t *Transport) RoundTripOnlyCachedConn(req *http.Request) (*http.Response, 
 
 // AddConn add a http3 connection, dial new conn if not exists.
 func (t *Transport) AddConn(ctx context.Context, addr string) error {
-	addr = authorityAddr(addr)
+	if err := t.init(); err != nil {
+		return err
+	}
+	addr = netutil.AuthorityAddr("https", addr)
 	cl, _, err := t.getClient(ctx, addr, false)
 	if err == nil {
-		cl.useCount.Add(-1)
+		t.release(cl)
 	}
 	return err
 }
 
 func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached bool) (rtc *roundTripperWithCount, isReused bool, err error) {
+	cl, reused, err := t.reserveClient(ctx, hostname, onlyCached)
+	if err != nil {
+		return nil, false, err
+	}
+	select {
+	case <-cl.dialing:
+		if cl.dialErr == nil {
+			return cl, reused, nil
+		}
+		t.removeClient(hostname, cl)
+		err = cl.dialErr
+	case <-ctx.Done():
+		err = context.Cause(ctx)
+	}
+	t.release(cl)
+	return nil, false, err
+}
+
+func (t *Transport) reserveClient(ctx context.Context, hostname string, onlyCached bool) (rtc *roundTripperWithCount, isReused bool, err error) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	if t.closed {
+	if t.closed.Load() {
 		return nil, false, ErrTransportClosed
 	}
 
@@ -355,14 +317,12 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 	}
 	select {
 	case <-cl.dialing:
-		if cl.dialErr != nil {
-			delete(t.clients, hostname)
-			return nil, false, cl.dialErr
-		}
-		select {
-		case <-cl.conn.HandshakeComplete():
-			isReused = true
-		default:
+		if cl.dialErr == nil {
+			select {
+			case <-cl.conn.HandshakeComplete():
+				isReused = true
+			default:
+			}
 		}
 	default:
 	}
@@ -370,7 +330,21 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 	return cl, isReused, nil
 }
 
-func (t *Transport) dial(ctx context.Context, hostname string) (*quic.Conn, clientConn, error) {
+func (t *Transport) settings() settingsFrame {
+	maxBytes := t.MaxResponseHeaderBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxResponseHeaderBytes
+	}
+	return settingsFrame{
+		Datagram: t.EnableDatagrams, ExtendedConnect: t.EnableExtendedConnect,
+		Other: t.AdditionalSettings, MaxFieldSectionSize: int64(maxBytes),
+	}
+}
+
+func (t *Transport) dial(ctx context.Context, hostname string) (*quic.Conn, *ClientConn, error) {
+	if err := t.settings().validate(); err != nil {
+		return nil, nil, err
+	}
 	var tlsConf *tls.Config
 	if t.TLSClientConfig == nil {
 		tlsConf = &tls.Config{}
@@ -399,7 +373,8 @@ func (t *Transport) dial(ctx context.Context, hostname string) (*quic.Conn, clie
 			trace := httptrace.ContextClientTrace(ctx)
 			traceConnectStart(trace, network, udpAddr.String())
 			traceTLSHandshakeStart(trace)
-			conn, err := t.transport.DialEarly(ctx, udpAddr, tlsCfg, cfg)
+			// DialAddrEarly owns the socket until this pooled QUIC connection closes.
+			conn, err := quic.DialAddrEarly(ctx, udpAddr.String(), tlsCfg, cfg)
 			var state tls.ConnectionState
 			if conn != nil {
 				state = conn.ConnectionState().TLS
@@ -413,21 +388,19 @@ func (t *Transport) dial(ctx context.Context, hostname string) (*quic.Conn, clie
 	if err != nil {
 		return nil, nil, err
 	}
-	cc := t.newClientConn(conn)
-	startUnidirectionalStreamAcceptLoop(conn, cc)
-	return conn, cc, nil
+	return conn, t.NewClientConn(conn), nil
 }
 
 // startUnidirectionalStreamAcceptLoop starts a goroutine that accepts incoming
 // unidirectional streams and passes them to the clientConn for handling.
-func startUnidirectionalStreamAcceptLoop(conn *quic.Conn, cc clientConn) {
+func startUnidirectionalStreamAcceptLoop(conn *quic.Conn, cc *ClientConn) {
 	go func() {
 		for {
 			str, err := conn.AcceptUniStream(context.Background())
 			if err != nil {
 				return
 			}
-			go cc.handleUnidirectionalStream(str)
+			go cc.conn.handleUnidirectionalStream(str)
 		}
 	}()
 }
@@ -454,13 +427,12 @@ func (t *Transport) resolveUDPAddr(ctx context.Context, network, addr string) (*
 	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
 }
 
-func (t *Transport) removeClient(hostname string) {
+func (t *Transport) removeClient(hostname string, cl *roundTripperWithCount) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	if t.clients == nil {
-		return
+	if t.clients[hostname] == cl {
+		delete(t.clients, hostname)
 	}
-	delete(t.clients, hostname)
 }
 
 // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
@@ -470,16 +442,7 @@ func (t *Transport) removeClient(hostname string) {
 // Obtaining a ClientConn is only needed for more advanced use cases, such as
 // using Extended CONNECT for WebTransport or the various MASQUE protocols.
 func (t *Transport) NewClientConn(conn *quic.Conn) *ClientConn {
-	c := newClientConn(
-		t.Options,
-		conn,
-		t.EnableDatagrams,
-		t.EnableExtendedConnect,
-		t.AdditionalSettings,
-		t.MaxResponseHeaderBytes,
-		t.DisableCompression,
-		t.Logger,
-	)
+	c := t.newClientConn(conn)
 	startUnidirectionalStreamAcceptLoop(conn, c)
 	return c
 }
@@ -489,49 +452,34 @@ func (t *Transport) NewClientConn(conn *quic.Conn) *ClientConn {
 // of the stream accept loops, by calling HandleUnidirectionalStream for incoming unidirectional
 // streams and HandleBidirectionalStream for incoming bidirectional streams.
 func (t *Transport) NewRawClientConn(conn *quic.Conn) *RawClientConn {
-	return &RawClientConn{
-		ClientConn: newClientConn(
-			t.Options,
-			conn,
-			t.EnableDatagrams,
-			t.EnableExtendedConnect,
-			t.AdditionalSettings,
-			t.MaxResponseHeaderBytes,
-			t.DisableCompression,
-			t.Logger,
-		),
-	}
+	return &RawClientConn{ClientConn: t.newClientConn(conn)}
 }
 
 // Close closes the QUIC connections that this Transport has used.
 // A Transport cannot be used after it has been closed.
 func (t *Transport) Close() error {
 	t.mutex.Lock()
-	defer t.mutex.Unlock()
-	for _, cl := range t.clients {
-		if err := cl.Close(); err != nil {
-			return err
-		}
-	}
+	clients := t.clients
 	t.clients = nil
-	if t.transport != nil {
-		if err := t.transport.Close(); err != nil {
-			return err
-		}
-		if err := t.transport.Conn.Close(); err != nil {
-			return err
-		}
-		t.transport = nil
+	t.closed.Store(true)
+	t.mutex.Unlock()
+	var err error
+	for _, cl := range clients {
+		err = errors.Join(err, cl.Close())
 	}
-	t.closed = true
-	return nil
+	return err
 }
 
-func hostnameFromURL(url *url.URL) string {
-	if url != nil {
-		return url.Host
+func (t *Transport) release(cl *roundTripperWithCount) {
+	if cl.useCount.Add(-1) == 0 && t.closed.Load() {
+		t.CloseIdleConnections()
 	}
-	return ""
+}
+
+// CloseWhenIdle stops new dials and drains in-flight requests after HTTP/3 is disabled.
+func (t *Transport) CloseWhenIdle() {
+	t.closed.Store(true)
+	t.CloseIdleConnections()
 }
 
 // CloseIdleConnections closes any QUIC connections in the transport's pool that are currently idle.
@@ -539,12 +487,41 @@ func hostnameFromURL(url *url.URL) string {
 // This method does not interrupt any connections currently in use.
 // It also does not affect connections obtained via NewClientConn.
 func (t *Transport) CloseIdleConnections() {
+	var idle []*roundTripperWithCount
 	t.mutex.Lock()
-	defer t.mutex.Unlock()
+	drain := t.closed.Load()
 	for hostname, cl := range t.clients {
-		if cl.useCount.Load() == 0 {
-			cl.Close()
-			delete(t.clients, hostname)
+		if cl.useCount.Load() != 0 {
+			continue
 		}
+		select {
+		case <-cl.dialing:
+		default:
+			if drain {
+				delete(t.clients, hostname)
+				idle = append(idle, cl)
+			}
+			continue
+		}
+		// RoundTrip returns as soon as headers arrive. A body may still be active.
+		if cl.clientConn != nil {
+			c := cl.clientConn.conn
+			c.streamMx.Lock()
+			active := len(c.streams) > 0
+			c.draining = drain
+			c.streamMx.Unlock()
+			if active {
+				if drain {
+					delete(t.clients, hostname)
+				}
+				continue
+			}
+		}
+		delete(t.clients, hostname)
+		idle = append(idle, cl)
+	}
+	t.mutex.Unlock()
+	for _, cl := range idle {
+		cl.Close()
 	}
 }

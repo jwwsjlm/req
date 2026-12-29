@@ -11,7 +11,6 @@ package req
 
 import (
 	"bufio"
-	"compress/gzip"
 	"container/list"
 	"context"
 	"crypto/tls"
@@ -25,9 +24,7 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
-	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +32,6 @@ import (
 
 	"github.com/jwwsjlm/req/v3/http2"
 	"github.com/jwwsjlm/req/v3/internal/altsvcutil"
-	"github.com/jwwsjlm/req/v3/internal/ascii"
 	"github.com/jwwsjlm/req/v3/internal/common"
 	"github.com/jwwsjlm/req/v3/internal/compress"
 	"github.com/jwwsjlm/req/v3/internal/dump"
@@ -199,11 +195,8 @@ func (t *Transport) WrapRoundTrip(wrappers ...HttpRoundTripWrapper) *Transport {
 		return t
 	}
 	if t.wrappedRoundTrip == nil {
-		t.httpRoundTripWrappers = wrappers
-		fn := func(req *http.Request) (*http.Response, error) {
-			return t.roundTrip(req)
-		}
-		t.wrappedRoundTrip = HttpRoundTripFunc(fn)
+		t.httpRoundTripWrappers = slices.Clone(wrappers)
+		t.wrappedRoundTrip = HttpRoundTripFunc(t.roundTrip)
 	} else {
 		t.httpRoundTripWrappers = append(t.httpRoundTripWrappers, wrappers...)
 	}
@@ -552,11 +545,8 @@ func (t *Transport) SetTLSHandshake(fn func(ctx context.Context, addr string, pl
 }
 
 type pendingAltSvc struct {
-	CurrentIndex int
-	Entries      []*altsvc.AltSvc
-	Mu           sync.Mutex
-	LastTime     time.Time
-	Transport    http.RoundTripper
+	// Empty while a dial or the first request is in flight. Guarded by pendingAltSvcsMu.
+	entries []*altsvc.AltSvc
 }
 
 // EnableForceHTTP1 enable force using HTTP1 (disabled by default).
@@ -578,10 +568,6 @@ func (t *Transport) EnableForceHTTP2() *Transport {
 // EnableH2C 启用无需 TLS 的明文 HTTP/2（h2c）连接。
 func (t *Transport) EnableH2C() *Transport {
 	t.Options.EnableH2C = true
-	t.t2.AllowHTTP = true
-	t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return net.Dial(network, addr)
-	}
 	return t
 }
 
@@ -589,8 +575,6 @@ func (t *Transport) EnableH2C() *Transport {
 // DisableH2C 禁用无需 TLS 的明文 HTTP/2（h2c）连接。
 func (t *Transport) DisableH2C() *Transport {
 	t.Options.EnableH2C = false
-	t.t2.AllowHTTP = false
-	t.t2.DialTLSContext = nil
 	return t
 }
 
@@ -616,26 +600,27 @@ func (t *Transport) DisableForceHttpVersion() *Transport {
 // DisableHTTP3 disables HTTP/3 and clears cached Alt-Svc state.
 // DisableHTTP3 禁用 HTTP/3，并清除已缓存的 Alt-Svc 和失败冷却状态。
 func (t *Transport) DisableHTTP3() {
+	t.pendingAltSvcsMu.Lock()
+	tr := t.t3
 	t.altSvcJar = nil
 	t.pendingAltSvcs = nil
 	t.http3AltSvcFails = nil
 	t.t3 = nil
+	if t.forceHttpVersion == h3 {
+		t.forceHttpVersion = ""
+	}
+	t.pendingAltSvcsMu.Unlock()
+	if tr != nil {
+		tr.CloseWhenIdle()
+	}
 }
 
 // EnableHTTP3 initializes HTTP/3 and Alt-Svc support if it is not already enabled.
 // EnableHTTP3 在尚未启用时初始化 HTTP/3 与 Alt-Svc 支持；初始化失败时保持禁用。
 func (t *Transport) EnableHTTP3() {
+	t.pendingAltSvcsMu.Lock()
+	defer t.pendingAltSvcsMu.Unlock()
 	if t.t3 != nil {
-		return
-	}
-
-	v := runtime.Version()
-	ss := strings.Split(v, ".")
-
-	if len(ss) < 2 || ss[0] != "go1" {
-		if t.Debugf != nil {
-			t.Debugf("bad go version format: %s", v)
-		}
 		return
 	}
 
@@ -681,30 +666,24 @@ type wrapResponseBodyFunc func(rc io.ReadCloser) io.ReadCloser
 
 func (t *Transport) handleResponseBody(res *http.Response, req *http.Request) {
 	if wrap, ok := req.Context().Value(wrapResponseBodyKey).(wrapResponseBodyFunc); ok {
-		t.wrapResponseBody(res, wrap)
+		if r, ok := res.Body.(*compress.Reader); ok {
+			r.Body = wrap(r.Body)
+		} else {
+			res.Body = wrap(res.Body)
+		}
 	}
-	t.autoDecodeResponseBody(res)
+	// A range offset refers to original bytes, even for a text file.
+	if req.Context().Value(segmentDownloadKey{}) == nil {
+		t.autoDecodeResponseBody(res)
+	}
 	dump.WrapResponseBodyIfNeeded(res, req, t.Dump)
-}
-
-var allowedProtocols = map[string]bool{
-	"h3": true,
 }
 
 func (t *Transport) handleAltSvc(req *http.Request, value string) {
 	addr := netutil.AuthorityKey(req.URL)
-	if t.isHTTP3AltSvcCoolingDown(addr) {
-		return
-	}
-	as := t.altSvcJar.GetAltSvc(addr)
-	if as != nil {
-		return
-	}
-
 	t.pendingAltSvcsMu.Lock()
 	defer t.pendingAltSvcsMu.Unlock()
-	_, ok := t.pendingAltSvcs[addr]
-	if ok {
+	if t.pendingAltSvcs[addr] != nil || t.coolingDownLocked(addr) || t.altSvcJar.GetAltSvc(addr) != nil {
 		return
 	}
 	ass, err := altsvcutil.ParseHeader(value)
@@ -714,60 +693,44 @@ func (t *Transport) handleAltSvc(req *http.Request, value string) {
 		}
 		return
 	}
-	var entries []*altsvc.AltSvc
+	entries := ass[:0]
 	for _, a := range ass {
-		if allowedProtocols[a.Protocol] {
+		if a.Protocol == "h3" && a.Expire.After(time.Now()) {
 			entries = append(entries, a)
 		}
 	}
 	if len(entries) > 0 {
-		pas := &pendingAltSvc{
-			Entries: entries,
-		}
+		pas := new(pendingAltSvc)
 		t.pendingAltSvcs[addr] = pas
-		go t.handlePendingAltSvc(req.URL, pas)
+		go t.handlePendingAltSvc(*req.URL, pas, entries, t.t3)
 	}
 }
 
-func (t *Transport) handlePendingAltSvc(u *url.URL, pas *pendingAltSvc) {
-	addr := netutil.AuthorityKey(u)
-	for i := pas.CurrentIndex; i < len(pas.Entries); i++ {
-		switch pas.Entries[i].Protocol {
-		case "h3": // only support h3 in alt-svc for now
-			u2 := altsvcutil.ConvertURL(pas.Entries[i], u)
-			hostname := u2.Host
-			err := t.t3.AddConn(context.Background(), hostname)
-			if err != nil {
-				if t.Debugf != nil {
-					t.Debugf("failed to get http3 connection: %s", err.Error())
-				}
-			} else {
-				pas.CurrentIndex = i
-				pas.Transport = t.t3
-				t.clearHTTP3AltSvcFailure(addr)
-				if t.Debugf != nil {
-					t.Debugf("detected that the server %s supports http3, will try to use http3 protocol in subsequent requests", hostname)
-				}
-				return
-			}
+func (t *Transport) handlePendingAltSvc(u url.URL, pas *pendingAltSvc, entries []*altsvc.AltSvc, tr *http3.Transport) {
+	addr := netutil.AuthorityKey(&u)
+	for len(entries) > 0 {
+		host := altsvcutil.ConvertURL(entries[0], &u).Host
+		if err := tr.AddConn(context.Background(), host); err == nil {
+			break
+		} else if t.Debugf != nil {
+			t.Debugf("failed to get http3 connection: %s", err)
 		}
+		entries = entries[1:]
 	}
-	t.markHTTP3AltSvcFailure(addr)
-}
-
-func (t *Transport) wrapResponseBody(res *http.Response, wrap wrapResponseBodyFunc) {
-	switch b := res.Body.(type) {
-	case *gzipReader:
-		b.body.body = wrap(b.body.body)
-	case compress.CompressReader:
-		b.SetUnderlyingBody(wrap(b.GetUnderlyingBody()))
-	default:
-		res.Body = wrap(res.Body)
+	t.pendingAltSvcsMu.Lock()
+	defer t.pendingAltSvcsMu.Unlock()
+	if t.pendingAltSvcs[addr] != pas {
+		return
 	}
+	if len(entries) == 0 {
+		t.markFailureLocked(addr)
+		return
+	}
+	pas.entries = entries
 }
 
 func (t *Transport) autoDecodeResponseBody(res *http.Response) {
-	if t.disableAutoDecode || res.Header.Get("Accept-Encoding") != "" {
+	if t.disableAutoDecode || res.Header.Get("Accept-Encoding") != "" || res.Header.Get("Content-Encoding") != "" {
 		return
 	}
 	contentType := res.Header.Get("Content-Type")
@@ -804,7 +767,7 @@ func (t *Transport) autoDecodeResponseBody(res *http.Response) {
 			t.Debugf("charset %s detected in Content-Type, auto-decode to utf-8", charset)
 		}
 		decodeReader := enc.NewDecoder().Reader(res.Body)
-		res.Body = &decodeReaderCloser{res.Body, decodeReader}
+		res.Body = &decodeReaderCloser{decodeReader, res.Body}
 		return
 	}
 	res.Body = newAutoDecodeReadCloser(res.Body, t)
@@ -835,7 +798,6 @@ func (t *Transport) Clone() *Transport {
 		autoDecodeContentType:       t.autoDecodeContentType,
 		forceHttpVersion:            t.forceHttpVersion,
 		rejectProxyWithSetHosts:     t.rejectProxyWithSetHosts,
-		httpRoundTripWrappers:       t.httpRoundTripWrappers,
 		http3AdditionalSettings:     cloneHTTP3Settings(t.http3AdditionalSettings),
 		http3EnableDatagrams:        t.http3EnableDatagrams,
 		http3EnableExtendedConnect:  t.http3EnableExtendedConnect,
@@ -858,13 +820,12 @@ func (t *Transport) Clone() *Transport {
 		}
 	}
 	t.pendingAltSvcsMu.Unlock()
-	if len(tt.httpRoundTripWrappers) > 0 { // clone transport middleware
-		fn := func(req *http.Request) (*http.Response, error) {
-			return tt.roundTrip(req)
-		}
-		tt.wrappedRoundTrip = HttpRoundTripFunc(fn)
-		for _, w := range tt.httpRoundTripWrappers {
-			tt.wrappedRoundTrip = w(tt.wrappedRoundTrip)
+	tt.WrapRoundTrip(t.httpRoundTripWrappers...)
+	for i, cookie := range tt.Cookies {
+		if cookie != nil {
+			cp := *cookie
+			cp.Unparsed = slices.Clone(cookie.Unparsed)
+			tt.Cookies[i] = &cp
 		}
 	}
 	if t.t2 != nil {
@@ -941,24 +902,13 @@ func (tr *transportRequest) setError(err error) {
 }
 
 func (t *Transport) roundTripAltSvc(req *http.Request, addr string, as *altsvc.AltSvc) (resp *http.Response, usedAltSvc bool, err error) {
-	return t.roundTripAltSvcWithRoundTripper(req, addr, as, nil)
-}
-
-func (t *Transport) roundTripAltSvcWithRoundTripper(req *http.Request, addr string, as *altsvc.AltSvc, rt http.RoundTripper) (resp *http.Response, usedAltSvc bool, err error) {
 	r := req.Clone(req.Context())
 	r.URL = altsvcutil.ConvertURL(as, req.URL)
 	switch as.Protocol {
 	case "h3":
-		if rt == nil {
-			rt = t.t3
-		}
-		return t.roundTripHTTP3AltSvc(req, r, addr, rt)
+		return t.roundTripHTTP3AltSvc(req, r, addr, t.t3)
 	case "h2":
-		if rt != nil {
-			resp, err = rt.RoundTrip(r)
-		} else {
-			resp, err = t.t2.RoundTrip(r)
-		}
+		resp, err = t.t2.RoundTrip(r)
 		usedAltSvc = err == nil
 	default:
 		// impossible!
@@ -1011,19 +961,17 @@ func (t *Transport) http3AltSvcFailureCooldownDuration() time.Duration {
 }
 
 func (t *Transport) isHTTP3AltSvcCoolingDown(addr string) bool {
-	cooldown := t.http3AltSvcFailureCooldownDuration()
-	if cooldown <= 0 || addr == "" {
-		return false
-	}
-
-	now := time.Now()
 	t.pendingAltSvcsMu.Lock()
 	defer t.pendingAltSvcsMu.Unlock()
+	return t.coolingDownLocked(addr)
+}
+
+func (t *Transport) coolingDownLocked(addr string) bool {
 	until, ok := t.http3AltSvcFails[addr]
-	if !ok {
+	if !ok || t.http3AltSvcFailureCooldown < 0 {
 		return false
 	}
-	if until.After(now) {
+	if until.After(time.Now()) {
 		return true
 	}
 	delete(t.http3AltSvcFails, addr)
@@ -1031,18 +979,22 @@ func (t *Transport) isHTTP3AltSvcCoolingDown(addr string) bool {
 }
 
 func (t *Transport) markHTTP3AltSvcFailure(addr string) {
+	t.pendingAltSvcsMu.Lock()
+	defer t.pendingAltSvcsMu.Unlock()
+	t.markFailureLocked(addr)
+}
+
+func (t *Transport) markFailureLocked(addr string) {
+	delete(t.pendingAltSvcs, addr)
 	cooldown := t.http3AltSvcFailureCooldownDuration()
 	if cooldown <= 0 || addr == "" {
 		return
 	}
 
-	t.pendingAltSvcsMu.Lock()
-	defer t.pendingAltSvcsMu.Unlock()
 	if t.http3AltSvcFails == nil {
 		t.http3AltSvcFails = make(map[string]time.Time)
 	}
 	t.http3AltSvcFails[addr] = time.Now().Add(cooldown)
-	delete(t.pendingAltSvcs, addr)
 }
 
 func (t *Transport) clearHTTP3AltSvcFailure(addr string) {
@@ -1059,34 +1011,34 @@ func (t *Transport) checkAltSvc(req *http.Request) (resp *http.Response, err err
 		return
 	}
 	addr := netutil.AuthorityKey(req.URL)
-	if t.isHTTP3AltSvcCoolingDown(addr) {
+	t.pendingAltSvcsMu.Lock()
+	if t.coolingDownLocked(addr) {
+		t.pendingAltSvcsMu.Unlock()
 		return
 	}
-	t.pendingAltSvcsMu.Lock()
-	pas, ok := t.pendingAltSvcs[addr]
+	pas := t.pendingAltSvcs[addr]
+	var entries []*altsvc.AltSvc
+	if pas != nil {
+		entries, pas.entries = pas.entries, nil
+	}
 	t.pendingAltSvcsMu.Unlock()
-	if ok && pas.Transport != nil {
-		pas.Mu.Lock()
-		if pas.Transport != nil {
-			pas.LastTime = time.Now()
-			var usedAltSvc bool
-			resp, usedAltSvc, err = t.roundTripAltSvcWithRoundTripper(req, addr, pas.Entries[pas.CurrentIndex], pas.Transport)
-			if err != nil {
-				pas.Transport = nil
-				if pas.CurrentIndex+1 < len(pas.Entries) {
-					pas.CurrentIndex++
-					go t.handlePendingAltSvc(req.URL, pas)
-				}
-			} else if usedAltSvc {
-				t.altSvcJar.SetAltSvc(addr, pas.Entries[pas.CurrentIndex])
-				t.pendingAltSvcsMu.Lock()
-				delete(t.pendingAltSvcs, addr)
-				t.pendingAltSvcsMu.Unlock()
-			} else {
-				pas.Transport = nil
-			}
+	if len(entries) > 0 {
+		var used bool
+		if entries[0].Expire.After(time.Now()) {
+			resp, used, err = t.roundTripAltSvc(req, addr, entries[0])
 		}
-		pas.Mu.Unlock()
+		t.pendingAltSvcsMu.Lock()
+		defer t.pendingAltSvcsMu.Unlock()
+		if t.pendingAltSvcs[addr] != pas {
+			return
+		}
+		if used {
+			t.altSvcJar.SetAltSvc(addr, entries[0])
+		} else if len(entries) > 1 {
+			go t.handlePendingAltSvc(*req.URL, pas, entries[1:], t.t3)
+			return
+		}
+		delete(t.pendingAltSvcs, addr)
 		return
 	}
 	if as := t.altSvcJar.GetAltSvc(addr); as != nil {
@@ -1094,22 +1046,6 @@ func (t *Transport) checkAltSvc(req *http.Request) (resp *http.Response, err err
 		return
 	}
 	return
-}
-
-func validateHeaders(hdrs http.Header) string {
-	for k, vv := range hdrs {
-		if !httpguts.ValidHeaderFieldName(k) {
-			return fmt.Sprintf("field name %q", k)
-		}
-		for _, v := range vv {
-			if !httpguts.ValidHeaderFieldValue(v) {
-				// Don't include the value in the error,
-				// because it may be sensitive.
-				return fmt.Sprintf("field value for %q", k)
-			}
-		}
-	}
-	return ""
 }
 
 func (t *Transport) roundTripForceHTTP3(req *http.Request, scheme string) (*http.Response, error) {
@@ -1157,15 +1093,15 @@ func (t *Transport) roundTripWithoutHTTP3(req *http.Request) (*http.Response, er
 func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error) {
 	ctx := req.Context()
 	trace := httptrace.ContextClientTrace(ctx)
+	origReq := req
+	if req.Body == NoBody {
+		req = req.WithContext(ctx)
+		req.Body = http.NoBody
+	}
 
 	if req.URL == nil {
 		closeBody(req)
 		return nil, errors.New("http: nil Request.URL")
-	}
-
-	resp, err = t.checkAltSvc(req)
-	if err != nil || resp != nil {
-		return
 	}
 
 	scheme := req.URL.Scheme
@@ -1173,13 +1109,13 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 
 	if isHTTP {
 		// Validate the outgoing headers.
-		if err := validateHeaders(req.Header); err != "" {
+		if err := header.Validate(req.Header); err != "" {
 			closeBody(req)
 			return nil, fmt.Errorf("net/http: invalid header %s", err)
 		}
 
 		// Validate the outgoing trailers too.
-		if err := validateHeaders(req.Trailer); err != "" {
+		if err := header.Validate(req.Trailer); err != "" {
 			closeBody(req)
 			return nil, fmt.Errorf("net/http: invalid trailer %s", err)
 		}
@@ -1189,19 +1125,44 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 		req.Header = make(http.Header)
 	}
 
-	if t.forceHttpVersion != "" {
+	if scheme == "http" && t.Options.EnableH2C && t.forceHttpVersion != h1 {
+		return t.t2.RoundTrip(req)
+	}
+	if scheme == "https" && t.forceHttpVersion == h3 {
+		return t.roundTripForceHTTP3(req, scheme)
+	}
+	if !isHTTP {
+		closeBody(req)
+		return nil, badStringError("unsupported protocol scheme", scheme)
+	}
+	if req.Method != "" && !header.ValidMethod(req.Method) {
+		closeBody(req)
+		return nil, fmt.Errorf("net/http: invalid method %q", req.Method)
+	}
+	if req.URL.Host == "" {
+		closeBody(req)
+		return nil, errors.New("http: no Host in request URL")
+	}
+	cm, err := t.connectMethodForRequest(req)
+	if err != nil {
+		closeBody(req)
+		return nil, err
+	}
+	directTLS := scheme == "https" && cm.proxyURL == nil && !cm.onlyH1
+	if directTLS {
 		switch t.forceHttpVersion {
-		case h3:
-			return t.roundTripForceHTTP3(req, scheme)
 		case h2:
 			return t.t2.RoundTrip(req)
+		case "":
+			if resp, err = t.checkAltSvc(req); err != nil || resp != nil {
+				return
+			}
 		}
 	}
 
-	origReq := req
 	req = setupRewindBody(req)
 
-	if scheme == "https" && t.forceHttpVersion != h1 {
+	if directTLS {
 		resp, err := t.t2.RoundTripOnlyCachedConn(req)
 		if err != h2internal.ErrNoCachedConn && !h2internal.CanRetryError(err) {
 			return resp, err
@@ -1220,19 +1181,6 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 				return nil, err
 			}
 		}
-	}
-
-	if !isHTTP {
-		closeBody(req)
-		return nil, badStringError("unsupported protocol scheme", scheme)
-	}
-	if req.Method != "" && !header.ValidMethod(req.Method) {
-		closeBody(req)
-		return nil, fmt.Errorf("net/http: invalid method %q", req.Method)
-	}
-	if req.URL.Host == "" {
-		closeBody(req)
-		return nil, errors.New("http: no Host in request URL")
 	}
 
 	// Transport request context.
@@ -1268,11 +1216,6 @@ func (t *Transport) roundTrip(req *http.Request) (resp *http.Response, err error
 
 		// treq gets modified by roundTrip, so we need to recreate for each retry.
 		treq := &transportRequest{Request: req, trace: trace, ctx: ctx, cancel: cancel}
-		cm, err := t.connectMethodForRequest(treq)
-		if err != nil {
-			closeBody(req)
-			return nil, err
-		}
 
 		// Get the cached or newly-created connection to either the
 		// host (for http or https), the http proxy, or the http proxy
@@ -1368,7 +1311,7 @@ func (r *readTrackingBody) Close() error {
 // This lets rewindBody avoid an error result when the request
 // does not have GetBody but the body hasn't been read at all yet.
 func setupRewindBody(req *http.Request) *http.Request {
-	if req.Body == nil || req.Body == NoBody {
+	if req.Body == nil || req.Body == http.NoBody {
 		return req
 	}
 	newReq := *req
@@ -1381,7 +1324,7 @@ func setupRewindBody(req *http.Request) *http.Request {
 // rewindBody takes care of closing req.Body when appropriate
 // (in all cases except when rewindBody returns req unmodified).
 func rewindBody(req *http.Request) (rewound *http.Request, err error) {
-	if req.Body == nil || req.Body == NoBody || (!req.Body.(*readTrackingBody).didRead && !req.Body.(*readTrackingBody).didClose) {
+	if req.Body == nil || req.Body == http.NoBody || (!req.Body.(*readTrackingBody).didRead && !req.Body.(*readTrackingBody).didClose) {
 		return req, nil // nothing to rewind
 	}
 	if !req.Body.(*readTrackingBody).didClose {
@@ -1429,7 +1372,7 @@ func (pc *persistConn) shouldRetryRequest(req *http.Request, err error) bool {
 	if _, ok := err.(nothingWrittenError); ok {
 		// We never wrote anything, so it's safe to retry, if there's no body or we
 		// can "rewind" the body with GetBody.
-		return outgoingLength(req) == 0 || req.GetBody != nil
+		return header.ContentLength(req) == 0 || req.GetBody != nil
 	}
 	if !isReplayable(req) {
 		// Don't retry non-idempotent requests.
@@ -1453,7 +1396,7 @@ func (pc *persistConn) shouldRetryRequest(req *http.Request, err error) bool {
 // connected from previous requests but are now sitting idle in
 // a "keep-alive" state. It does not interrupt any connections currently
 // in use.
-// CloseIdleConnections 关闭 HTTP/1、HTTP/2 中当前空闲的 keep-alive 连接，不中断正在使用的连接。
+// CloseIdleConnections 关闭 HTTP/1、HTTP/2、HTTP/3 的空闲连接，不中断正在使用的连接。
 func (t *Transport) CloseIdleConnections() {
 	t.idleMu.Lock()
 	m := t.idleConn
@@ -1477,18 +1420,22 @@ func (t *Transport) CloseIdleConnections() {
 	if t2 := t.t2; t2 != nil {
 		t2.CloseIdleConnections()
 	}
+	if t3 := t.t3; t3 != nil {
+		t3.CloseIdleConnections()
+	}
 }
 
-func (t *Transport) connectMethodForRequest(treq *transportRequest) (cm connectMethod, err error) {
-	cm.targetScheme = treq.URL.Scheme
-	cm.targetAddr = canonicalAddr(treq.URL)
+func (t *Transport) connectMethodForRequest(req *http.Request) (cm connectMethod, err error) {
+	cm.targetScheme = req.URL.Scheme
+	cm.targetAddr = canonicalAddr(req.URL)
 	if t.Proxy != nil {
-		cm.proxyURL, err = t.Proxy(treq.Request)
+		cm.proxyURL, err = t.Proxy(req)
 		if err == nil && cm.proxyURL != nil && t.rejectProxyWithSetHosts {
 			err = errors.New("req: SetHosts cannot be used with a proxy")
 		}
 	}
-	cm.onlyH1 = t.forceHttpVersion == h1 || requestRequiresHTTP1(treq.Request)
+	cm.onlyH1 = t.forceHttpVersion == h1 || requestRequiresHTTP1(req)
+	cm.onlyH2 = !cm.onlyH1 && t.forceHttpVersion == h2 && cm.targetScheme == "https"
 	return cm, err
 }
 
@@ -1780,22 +1727,6 @@ func (t *Transport) removeIdleConnLocked(pconn *persistConn) bool {
 		}
 	}
 	return removed
-}
-
-var zeroDialer net.Dialer
-
-func (t *Transport) dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	if t.DialContext != nil {
-		c, err := t.DialContext(ctx, network, addr)
-		if c == nil && err == nil {
-			err = errors.New("net/http: Transport.DialContext hook returned (nil, nil)")
-		}
-		return c, err
-	}
-	if t.Resolver != nil {
-		return (&net.Dialer{Resolver: t.Resolver}).DialContext(ctx, network, addr)
-	}
-	return zeroDialer.DialContext(ctx, network, addr)
 }
 
 // A wantConn records state about a wanted connection
@@ -2188,49 +2119,19 @@ func (pc *persistConn) addTLS(ctx context.Context, name string, trace *httptrace
 	if cfg.ServerName == "" {
 		cfg.ServerName = name
 	}
-	if pc.cacheKey.onlyH1 {
+	if forProxy || pc.cacheKey.onlyH1 {
+		// The CONNECT request itself is written as HTTP/1.1.
 		cfg.NextProtos = nil
+	} else if pc.cacheKey.onlyH2 {
+		cfg.NextProtos = []string{h2internal.NextProtoTLS}
 	}
-	plainConn := pc.conn
-	tlsConn := tls.Client(plainConn, cfg)
-	errc := make(chan error, 2)
-	var timer *time.Timer // for canceling TLS handshake
-	if d := pc.t.TLSHandshakeTimeout; d != 0 {
-		timer = time.AfterFunc(d, func() {
-			errc <- tlsHandshakeTimeoutError{}
-		})
-	}
-	go func() {
-		if trace != nil && trace.TLSHandshakeStart != nil {
-			trace.TLSHandshakeStart()
-		}
-		err := tlsConn.HandshakeContext(ctx)
-		if timer != nil {
-			timer.Stop()
-		}
-		errc <- err
-	}()
-	if err := <-errc; err != nil {
-		plainConn.Close()
-		if err == (tlsHandshakeTimeoutError{}) {
-			// Now that we have closed the connection,
-			// wait for the call to HandshakeContext to return.
-			<-errc
-		}
-		if trace != nil && trace.TLSHandshakeDone != nil {
-			trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-		}
+	conn := tls.Client(pc.conn, cfg)
+	cs, err := transport.Handshake(ctx, trace, conn, pc.t.TLSHandshakeTimeout)
+	if err != nil {
 		return err
 	}
-	cs := tlsConn.ConnectionState()
-	if trace != nil && trace.TLSHandshakeDone != nil {
-		trace.TLSHandshakeDone(cs, nil)
-	}
-	pc.tlsState = &cs
-	pc.conn = tlsConn
-	if !forProxy && pc.t.forceHttpVersion == h2 && cs.NegotiatedProtocol != h2internal.NextProtoTLS {
-		return newHttp2NotSupportedError(cs.NegotiatedProtocol)
-	}
+	pc.tlsState = cs
+	pc.conn = conn
 	return nil
 }
 
@@ -2242,86 +2143,17 @@ func newHttp2NotSupportedError(negotiatedProtocol string) error {
 	return errors.New(errMsg)
 }
 
-type customTLSHandshakeResult struct {
-	conn  net.Conn
-	state *tls.ConnectionState
-	err   error
-}
+type onlyHTTP1Key struct{}
 
 func (t *Transport) customTlsHandshake(ctx context.Context, trace *httptrace.ClientTrace, addr string, pconn *persistConn) error {
-	plainConn := pconn.conn
-	hookCtx, cancelHook := context.WithCancel(ctx)
-	defer cancelHook()
-
-	var timeout <-chan time.Time
-	var timer *time.Timer
-	if d := t.TLSHandshakeTimeout; d != 0 {
-		timer = time.NewTimer(d)
-		timeout = timer.C
-		defer timer.Stop()
+	if t.tlsFingerprint != nil && pconn.cacheKey.onlyH1 {
+		ctx = context.WithValue(ctx, onlyHTTP1Key{}, true)
 	}
-	if trace != nil && trace.TLSHandshakeStart != nil {
-		trace.TLSHandshakeStart()
+	conn, state, err := transport.CustomHandshake(ctx, trace, &t.Options, addr, pconn.conn, false)
+	if err == nil {
+		pconn.conn, pconn.tlsState = conn, state
 	}
-
-	resultc := make(chan customTLSHandshakeResult)
-	abandoned := make(chan struct{})
-	go func() {
-		conn, state, err := t.TLSHandshakeContext(hookCtx, addr, plainConn)
-		if err == nil && (conn == nil || state == nil) {
-			err = errors.New("net/http: TLSHandshakeContext hook returned an incomplete result")
-		}
-		result := customTLSHandshakeResult{conn: conn, state: state, err: err}
-		select {
-		case resultc <- result:
-		case <-abandoned:
-			if result.conn != nil {
-				result.conn.Close()
-			}
-		}
-	}()
-
-	var result customTLSHandshakeResult
-	select {
-	case result = <-resultc:
-		if result.err == nil {
-			// Success transfers the returned connection back to Transport. The hook
-			// owns the input connection here and must have either wrapped it or
-			// closed it before returning an independent connection.
-			pconn.conn = result.conn
-			pconn.tlsState = result.state
-			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(*result.state, nil)
-			}
-			return nil
-		}
-		plainConn.Close()
-		if result.conn != nil {
-			result.conn.Close()
-		}
-		if trace != nil && trace.TLSHandshakeDone != nil {
-			trace.TLSHandshakeDone(tls.ConnectionState{}, result.err)
-		}
-		return result.err
-	case <-ctx.Done():
-		cancelHook()
-		plainConn.Close()
-		close(abandoned)
-		err := ctx.Err()
-		if trace != nil && trace.TLSHandshakeDone != nil {
-			trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-		}
-		return err
-	case <-timeout:
-		cancelHook()
-		plainConn.Close()
-		close(abandoned)
-		err := tlsHandshakeTimeoutError{}
-		if trace != nil && trace.TLSHandshakeDone != nil {
-			trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-		}
-		return err
-	}
+	return err
 }
 
 var testHookProxyConnectTimeout = context.WithTimeout
@@ -2351,29 +2183,14 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 			return nil, wrapErr(err)
 		}
 		if tc, ok := pconn.conn.(reqtls.Conn); ok {
-			// Handshake here, in case DialTLS didn't. TLSNextProto below
-			// depends on it for knowing the connection state.
-			if trace != nil && trace.TLSHandshakeStart != nil {
-				trace.TLSHandshakeStart()
-			}
-			if err := tc.HandshakeContext(ctx); err != nil {
-				go pconn.conn.Close()
-				if trace != nil && trace.TLSHandshakeDone != nil {
-					trace.TLSHandshakeDone(tls.ConnectionState{}, err)
-				}
+			cs, err := transport.Handshake(ctx, trace, tc, 0)
+			if err != nil {
 				return nil, err
 			}
-			cs := tc.ConnectionState()
-			if trace != nil && trace.TLSHandshakeDone != nil {
-				trace.TLSHandshakeDone(cs, nil)
-			}
-			pconn.tlsState = &cs
-			if cm.proxyURL == nil && pconn.t.forceHttpVersion == h2 && cs.NegotiatedProtocol != h2internal.NextProtoTLS {
-				return nil, newHttp2NotSupportedError(cs.NegotiatedProtocol)
-			}
+			pconn.tlsState = cs
 		}
 	} else {
-		conn, err := t.dial(ctx, "tcp", cm.addr())
+		conn, err := transport.Dial(ctx, &t.Options, "tcp", cm.addr())
 		if err != nil {
 			return nil, wrapErr(err)
 		}
@@ -2535,17 +2352,32 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		}
 	}
 
+	s := pconn.tlsState
 	//lint:ignore SA1019 Preserve the ALPN contract of user-provided TLS connections.
-	if s := pconn.tlsState; t.forceHttpVersion != h1 && s != nil && s.NegotiatedProtocolIsMutual && s.NegotiatedProtocol != "" {
-		if s.NegotiatedProtocol == h2internal.NextProtoTLS {
-			if used, err := t.t2.AddConn(pconn.conn, cm.targetAddr); err != nil {
-				go pconn.conn.Close()
-				return nil, err
-			} else if !used {
-				go pconn.conn.Close()
-			}
-			return &persistConn{t: t, cacheKey: pconn.cacheKey, alt: t.t2}, nil
+	if !cm.onlyH1 && s != nil && s.NegotiatedProtocolIsMutual && s.NegotiatedProtocol == h2internal.NextProtoTLS {
+		key := cm.targetAddr
+		var alt http.RoundTripper = t.t2
+		if cm.proxyURL != nil {
+			// A tunnel belongs to its proxy route. A cache miss must reopen CONNECT.
+			key += "\x00" + pconn.cacheKey.proxy
+			alt = HttpRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return t.t2.RoundTripOnConn(req, key)
+			})
 		}
+		if used, err := t.t2.AddConn(pconn.conn, key); err != nil {
+			go pconn.conn.Close()
+			return nil, err
+		} else if !used {
+			go pconn.conn.Close()
+		}
+		return &persistConn{t: t, cacheKey: pconn.cacheKey, alt: alt}, nil
+	}
+	if cm.onlyH2 {
+		pconn.conn.Close()
+		if s == nil {
+			return nil, newHttp2NotSupportedError("")
+		}
+		return nil, newHttp2NotSupportedError(s.NegotiatedProtocol)
 	}
 
 	pconn.br = bufio.NewReaderSize(pconn, t.readBufferSize())
@@ -2610,6 +2442,7 @@ type connectMethod struct {
 	// be reused for different targetAddr values.
 	targetAddr string
 	onlyH1     bool // whether to disable HTTP/2 and force HTTP/1
+	onlyH2     bool
 }
 
 func (cm *connectMethod) key() connectMethodKey {
@@ -2626,6 +2459,7 @@ func (cm *connectMethod) key() connectMethodKey {
 		scheme: cm.targetScheme,
 		addr:   targetAddr,
 		onlyH1: cm.onlyH1,
+		onlyH2: cm.onlyH2,
 	}
 }
 
@@ -2661,6 +2495,7 @@ func (cm *connectMethod) tlsHost() string {
 type connectMethodKey struct {
 	proxy, scheme, addr string
 	onlyH1              bool
+	onlyH2              bool
 }
 
 func (k connectMethodKey) String() string {
@@ -2680,19 +2515,20 @@ type persistConn struct {
 	// If it's non-nil, the rest of the fields are unused.
 	alt http.RoundTripper
 
-	t         *Transport
-	cacheKey  connectMethodKey
-	conn      net.Conn
-	tlsState  *tls.ConnectionState
-	br        *bufio.Reader       // from conn
-	bw        *bufio.Writer       // to conn
-	nwrite    int64               // bytes written
-	reqch     chan requestAndChan // written by roundTrip; read by readLoop
-	writech   chan writeRequest   // written by roundTrip; read by writeLoop
-	closech   chan struct{}       // closed when conn closed
-	isProxy   bool
-	sawEOF    bool  // whether we've seen EOF from conn; owned by readLoop
-	readLimit int64 // bytes allowed to be read; owned by readLoop
+	t          *Transport
+	cacheKey   connectMethodKey
+	conn       net.Conn
+	tlsState   *tls.ConnectionState
+	br         *bufio.Reader       // from conn
+	bw         *bufio.Writer       // to conn
+	nwrite     int64               // bytes written
+	reqch      chan requestAndChan // written by roundTrip; read by readLoop
+	writech    chan writeRequest   // written by roundTrip; read by writeLoop
+	closech    chan struct{}       // closed when conn closed
+	isProxy    bool
+	sawEOF     bool   // whether we've seen EOF from conn; owned by readLoop
+	readLimit  int64  // bytes allowed to be read; owned by readLoop
+	headerDump []byte // non-nil only while reading response headers for a dump
 	// writeErrCh passes the request write error (usually nil)
 	// from the writeLoop goroutine to the readLoop which passes
 	// it off to the res.Body reader, which then uses it to decide
@@ -2717,76 +2553,18 @@ type persistConn struct {
 	mutateHeaderFunc func(http.Header)
 }
 
-// RFC 7234, section 5.4: Should treat
-//
-//	Pragma: no-cache
-//
-// like
-//
-//	Cache-Control: no-cache
-func fixPragmaCacheControl(header http.Header) {
-	if hp, ok := header["Pragma"]; ok && len(hp) > 0 && hp[0] == "no-cache" {
-		if _, presentcc := header["Cache-Control"]; !presentcc {
-			header["Cache-Control"] = []string{"no-cache"}
-		}
-	}
-}
-
-// readResponse reads an HTTP response (or two, in the case of "Expect:
-// 100-continue") from the server. It returns the final non-100 one.
-// trace is optional.
 func (pc *persistConn) _readResponse(req *http.Request) (*http.Response, error) {
 	ds := dump.GetResponseHeaderDumpers(req.Context(), pc.t.Dump)
-	tp := newTextprotoReader(pc.br, ds)
-	resp := &http.Response{
-		Request: req,
+	if !ds.ShouldDump() {
+		return http.ReadResponse(pc.br, req)
 	}
-
-	// Parse the first line of the response.
-	line, err := tp.ReadLine()
-	if err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return nil, err
-	}
-	proto, status, ok := strings.Cut(line, " ")
-	if !ok {
-		return nil, badStringError("malformed HTTP response", line)
-	}
-	resp.Proto = proto
-	resp.Status = strings.TrimLeft(status, " ")
-
-	statusCode, _, _ := strings.Cut(resp.Status, " ")
-	if len(statusCode) != 3 {
-		return nil, badStringError("malformed HTTP status code", statusCode)
-	}
-	resp.StatusCode, err = strconv.Atoi(statusCode)
-	if err != nil || resp.StatusCode < 0 {
-		return nil, badStringError("malformed HTTP status code", statusCode)
-	}
-	if resp.ProtoMajor, resp.ProtoMinor, ok = http.ParseHTTPVersion(resp.Proto); !ok {
-		return nil, badStringError("malformed HTTP version", resp.Proto)
-	}
-
-	// Parse the response headers.
-	mimeHeader, err := tp.ReadMIMEHeader()
-	if err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return nil, err
-	}
-	resp.Header = http.Header(mimeHeader)
-
-	fixPragmaCacheControl(resp.Header)
-
-	err = readTransfer(resp, pc.br)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	// Include bytes peeked by readLoop and leave read-ahead for the next body or response.
+	buffered, _ := pc.br.Peek(pc.br.Buffered())
+	pc.headerDump = append([]byte{}, buffered...)
+	resp, err := http.ReadResponse(pc.br, req)
+	ds.DumpResponseHeader(pc.headerDump[:len(pc.headerDump)-pc.br.Buffered()])
+	pc.headerDump = nil
+	return resp, err
 }
 
 func (pc *persistConn) maxHeaderResponseSize() int64 {
@@ -2804,6 +2582,9 @@ func (pc *persistConn) Read(p []byte) (n int, err error) {
 		p = p[:pc.readLimit]
 	}
 	n, err = pc.conn.Read(p)
+	if pc.headerDump != nil {
+		pc.headerDump = append(pc.headerDump, p[:n]...)
+	}
 	if err == io.EOF {
 		pc.sawEOF = true
 	}
@@ -3058,22 +2839,7 @@ func (pc *persistConn) readLoop() {
 		}
 
 		resp.Body = body
-		if rc.addedGzip && ascii.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
-			resp.Body = &gzipReader{body: body}
-			resp.Header.Del("Content-Encoding")
-			resp.Header.Del("Content-Length")
-			resp.ContentLength = -1
-			resp.Uncompressed = true
-		} else if pc.t.AutoDecompression {
-			contentEncoding := resp.Header.Get("Content-Encoding")
-			if contentEncoding != "" {
-				resp.Header.Del("Content-Encoding")
-				resp.Header.Del("Content-Length")
-				resp.ContentLength = -1
-				resp.Uncompressed = true
-				resp.Body = compress.NewCompressReader(resp.Body, contentEncoding)
-			}
-		}
+		compress.Decompress(resp, rc.addedGzip, pc.t.AutoDecompression)
 
 		select {
 		case rc.ch <- responseAndError{res: resp}:
@@ -3416,39 +3182,33 @@ func (pc *persistConn) writeRequest(r *http.Request, w io.Writer, usingProxy boo
 		}
 	}
 
-	_, err = fmt.Fprintf(w, "%s %s HTTP/1.1\r\n", valueOrDefault(r.Method, "GET"), ruri)
+	_, err = io.WriteString(w, valueOrDefault(r.Method, "GET")+" "+ruri+" HTTP/1.1\r\n")
 	if err != nil {
 		return err
 	}
 
-	_writeHeader := func(key string, values ...string) error {
+	traced := trace != nil && trace.WroteHeaderField != nil
+	emitHeader := func(key string, values ...string) error {
 		for _, value := range values {
-			_, err := fmt.Fprintf(w, "%s: %s\r\n", key, value)
+			_, err := io.WriteString(w, key+": "+value+"\r\n")
 			if err != nil {
 				return err
 			}
 		}
-		if trace != nil && trace.WroteHeaderField != nil {
+		if traced {
 			trace.WroteHeaderField(key, values)
 		}
 		return nil
 	}
 
-	var writeHeader func(key string, values ...string) error
+	writeHeader := emitHeader
 	var kvs []header.KeyValues
-	sort := false
-
-	if r.Header != nil && len(r.Header[header.HeaderOderKey]) > 0 {
+	order := r.Header[header.HeaderOderKey]
+	if len(order) > 0 {
 		writeHeader = func(key string, values ...string) error {
-			kvs = append(kvs, header.KeyValues{
-				Key:    key,
-				Values: values,
-			})
+			kvs = append(kvs, header.KeyValues{Key: key, Values: values})
 			return nil
 		}
-		sort = true
-	} else {
-		writeHeader = _writeHeader
 	}
 	// Header lines
 	err = writeHeader("Host", host)
@@ -3479,22 +3239,24 @@ func (pc *persistConn) writeRequest(r *http.Request, w io.Writer, usingProxy boo
 		return err
 	}
 
-	err = headerWriteSubset(r.Header, reqWriteExcludeHeader, writeHeader, sort)
-	if err != nil {
+	writeFields := func(h http.Header, exclude map[string]bool) error {
+		if len(order) == 0 && !traced {
+			return h.WriteSubset(w, exclude)
+		}
+		return headerWriteSubset(h, exclude, writeHeader, len(order) > 0)
+	}
+	if err := writeFields(r.Header, reqWriteExcludeHeader); err != nil {
 		return err
 	}
-
 	if extraHeaders != nil {
-		err = headerWrite(extraHeaders, writeHeader, sort)
-		if err != nil {
+		if err := writeFields(extraHeaders, nil); err != nil {
 			return err
 		}
 	}
-
-	if sort { // sort and write headers
-		header.SortKeyValues(kvs, r.Header[header.HeaderOderKey])
-		for _, kv := range kvs {
-			_writeHeader(kv.Key, kv.Values...)
+	header.SortKeyValues(kvs, order)
+	for _, kv := range kvs {
+		if err := emitHeader(kv.Key, kv.Values...); err != nil {
+			return err
 		}
 	}
 
@@ -3943,46 +3705,7 @@ func (es *bodyEOFSignal) condfn(err error) error {
 	return err
 }
 
-// gzipReader wraps a response body so it can lazily
-// call gzip.NewReader on the first call to Read
-type gzipReader struct {
-	_    incomparable
-	body *bodyEOFSignal // underlying HTTP/1 response body framing
-	zr   *gzip.Reader   // lazily-initialized gzip reader
-	zerr error          // any error from gzip.NewReader; sticky
-}
-
-func (gz *gzipReader) Read(p []byte) (n int, err error) {
-	if gz.zr == nil {
-		if gz.zerr == nil {
-			gz.zr, gz.zerr = gzip.NewReader(gz.body)
-		}
-		if gz.zerr != nil {
-			return 0, gz.zerr
-		}
-	}
-
-	gz.body.mu.Lock()
-	if gz.body.closed {
-		err = errReadOnClosedResBody
-	}
-	gz.body.mu.Unlock()
-
-	if err != nil {
-		return 0, err
-	}
-	return gz.zr.Read(p)
-}
-
-func (gz *gzipReader) Close() error {
-	return gz.body.Close()
-}
-
-type tlsHandshakeTimeoutError struct{}
-
-func (tlsHandshakeTimeoutError) Timeout() bool   { return true }
-func (tlsHandshakeTimeoutError) Temporary() bool { return true }
-func (tlsHandshakeTimeoutError) Error() string   { return "net/http: TLS handshake timeout" }
+type tlsHandshakeTimeoutError = transport.TLSHandshakeTimeoutError
 
 // fakeLocker is a sync.Locker which does nothing. It's used to guard
 // test-only fields when not under test, to avoid runtime atomic

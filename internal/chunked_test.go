@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/http/httputil"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -28,7 +29,7 @@ func TestChunk(t *testing.T) {
 		t.Fatalf("chunk writer wrote %q; want %q", g, e)
 	}
 
-	r := NewChunkedReader(&b)
+	r := httputil.NewChunkedReader(&b)
 	data, err := io.ReadAll(r)
 	if err != nil {
 		t.Logf(`data: "%s"`, data)
@@ -48,7 +49,7 @@ func TestChunkReadMultiple(t *testing.T) {
 		w.Write([]byte("bar"))
 		w.Close()
 
-		r := NewChunkedReader(&b)
+		r := httputil.NewChunkedReader(&b)
 		buf := make([]byte, 10)
 		n, err := r.Read(buf)
 		if n != 6 || err != io.EOF {
@@ -75,7 +76,7 @@ func TestChunkReadMultiple(t *testing.T) {
 		w.Write([]byte(shortChunk))
 		w.Close()
 
-		r := NewChunkedReader(bufio.NewReaderSize(&b, 16))
+		r := httputil.NewChunkedReader(bufio.NewReaderSize(&b, 16))
 		buf := make([]byte, len(fillBufChunk)+len(shortChunk))
 		n, err := r.Read(buf)
 		if n != len(fillBufChunk) || err != nil {
@@ -94,7 +95,7 @@ func TestChunkReadMultiple(t *testing.T) {
 
 	// And test that we see an EOF chunk, even though our buffer is already full:
 	{
-		r := NewChunkedReader(bufio.NewReader(strings.NewReader("3\r\nfoo\r\n0\r\n")))
+		r := httputil.NewChunkedReader(bufio.NewReader(strings.NewReader("3\r\nfoo\r\n0\r\n")))
 		buf := make([]byte, 3)
 		n, err := r.Read(buf)
 		if n != 3 || err != io.EOF {
@@ -124,7 +125,7 @@ func TestChunkReaderAllocs(t *testing.T) {
 	mallocs := testing.AllocsPerRun(100, func() {
 		byter.Seek(0, io.SeekStart)
 		bufr.Reset(byter)
-		r := NewChunkedReader(bufr)
+		r := httputil.NewChunkedReader(bufr)
 		n, err := io.ReadFull(r, readBuf)
 		if n != len(readBuf)-1 {
 			t.Fatalf("read %d bytes; want %d", n, len(readBuf)-1)
@@ -138,7 +139,7 @@ func TestChunkReaderAllocs(t *testing.T) {
 	}
 }
 
-func TestParseHexUint(t *testing.T) {
+func TestChunkLength(t *testing.T) {
 	type testCase struct {
 		in      string
 		want    uint64
@@ -158,16 +159,32 @@ func TestParseHexUint(t *testing.T) {
 		tests = append(tests, testCase{in: fmt.Sprintf("%x", i), want: i})
 	}
 	for _, tt := range tests {
-		got, err := parseHexUint([]byte(tt.in))
+		payload := strings.Repeat("a", int(min(tt.want, 1234)))
+		in := tt.in + "\r\n" + payload + "\r\n0\r\n"
+		got, err := io.ReadAll(httputil.NewChunkedReader(strings.NewReader(in)))
 		if tt.wantErr != "" {
 			if !strings.Contains(fmt.Sprint(err), tt.wantErr) {
-				t.Errorf("parseHexUint(%q) = %v, %v; want error %q", tt.in, got, err, tt.wantErr)
+				t.Errorf("size %q: %v, want error %q", tt.in, err, tt.wantErr)
 			}
-		} else {
-			if err != nil || got != tt.want {
-				t.Errorf("parseHexUint(%q) = %v, %v; want %v", tt.in, got, err, tt.want)
+		} else if tt.want > 1234 {
+			if err != io.ErrUnexpectedEOF {
+				t.Errorf("size %q: want short read, got %v", tt.in, err)
 			}
+		} else if err != nil || string(got) != payload {
+			t.Errorf("size %q: read %d bytes, err=%v", tt.in, len(got), err)
 		}
+	}
+}
+
+func TestStreamChunkFlush(t *testing.T) {
+	var wire bytes.Buffer
+	w := NewChunkedWriter(bufio.NewWriter(&wire))
+	for n := 1; n < 128; n++ {
+		want := strings.Repeat("x", n)
+		if _, err := w.Write([]byte(want)); err != nil || wire.String() != fmt.Sprintf("%x\r\n%s\r\n", n, want) {
+			t.Fatalf("n=%d chunk=%q err=%v", n, wire.String(), err)
+		}
+		wire.Reset()
 	}
 }
 
@@ -177,7 +194,7 @@ func TestChunkReadingIgnoresExtensions(t *testing.T) {
 		"17;someext\r\n" + // token without value
 		"world! 0123456789abcdef\r\n" +
 		"0;someextension=sometoken\r\n" // token=token
-	data, err := io.ReadAll(NewChunkedReader(strings.NewReader(in)))
+	data, err := io.ReadAll(httputil.NewChunkedReader(strings.NewReader(in)))
 	if err != nil {
 		t.Fatalf("ReadAll = %q, %v", data, err)
 	}
@@ -193,7 +210,7 @@ func TestChunkReadPartial(t *testing.T) {
 	go func() {
 		pw.Write([]byte("7\r\n1234567"))
 	}()
-	cr := NewChunkedReader(pr)
+	cr := httputil.NewChunkedReader(pr)
 	readBuf := make([]byte, 7)
 	n, err := cr.Read(readBuf)
 	if err != nil {
@@ -219,13 +236,13 @@ func TestIncompleteChunk(t *testing.T) {
 
 	for i := 0; i < len(valid); i++ {
 		incomplete := valid[:i]
-		r := NewChunkedReader(strings.NewReader(incomplete))
+		r := httputil.NewChunkedReader(strings.NewReader(incomplete))
 		if _, err := io.ReadAll(r); err != io.ErrUnexpectedEOF {
 			t.Errorf("expected io.ErrUnexpectedEOF for %q, got %v", incomplete, err)
 		}
 	}
 
-	r := NewChunkedReader(strings.NewReader(valid))
+	r := httputil.NewChunkedReader(strings.NewReader(valid))
 	if _, err := io.ReadAll(r); err != nil {
 		t.Errorf("unexpected error for %q: %v", valid, err)
 	}
@@ -234,7 +251,7 @@ func TestIncompleteChunk(t *testing.T) {
 func TestChunkEndReadError(t *testing.T) {
 	readErr := fmt.Errorf("chunk end read error")
 
-	r := NewChunkedReader(io.MultiReader(strings.NewReader("4\r\nabcd"), iotest.ErrReader(readErr)))
+	r := httputil.NewChunkedReader(io.MultiReader(strings.NewReader("4\r\nabcd"), iotest.ErrReader(readErr)))
 	if _, err := io.ReadAll(r); err != readErr {
 		t.Errorf("expected %v, got %v", readErr, err)
 	}

@@ -12,7 +12,9 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/jwwsjlm/req/v3/internal/dump"
+	"github.com/jwwsjlm/req/v3/internal/header"
 	"github.com/quic-go/qpack"
+	"github.com/quic-go/quic-go/http3/qlog"
 )
 
 type qpackError struct{ err error }
@@ -22,215 +24,101 @@ func (e *qpackError) Unwrap() error { return e.err }
 
 var errHeaderTooLarge = errors.New("http3: headers too large")
 
-type header struct {
-	// Pseudo header fields defined in RFC 9114
-	Path      string
-	Method    string
-	Authority string
-	Scheme    string
-	Status    string
-	// for Extended connect
-	Protocol string
-	// parsed and deduplicated. -1 if no Content-Length header is sent
-	ContentLength int64
-	// all non-pseudo headers
-	Headers http.Header
-}
-
-// connection-specific header fields must not be sent on HTTP/3
-var invalidHeaderFields = [...]string{
-	"connection",
-	"keep-alive",
-	"proxy-connection",
-	"transfer-encoding",
-	"upgrade",
-}
-
-func parseHeaders(decodeFn qpack.DecodeFunc, isRequest bool, sizeLimit int, headerFields *[]qpack.HeaderField, ds dump.Dumpers) (header, error) {
-	hdr := header{Headers: make(http.Header)}
-	var readFirstRegularHeader, readContentLength bool
-	var contentLengthStr string
-
+// A nil status marks trailers. Both blocks use the same decoded size budget.
+func decodeFields(headers http.Header, status *int, decodeFn qpack.DecodeFunc, sizeLimit int, headerFields *[]qlog.HeaderField, ds dump.Dumpers) error {
 	for {
 		h, err := decodeFn()
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return header{}, &qpackError{err}
+			return &qpackError{err}
 		}
 		if ds.ShouldDump() {
-			ds.DumpResponseHeader(fmt.Appendf([]byte{}, "%s: %s\r\n", h.Name, h.Value))
+			ds.DumpResponseHeader(fmt.Appendf(nil, "%s: %s\r\n", h.Name, h.Value))
 		}
-
-		if headerFields != nil {
-			*headerFields = append(*headerFields, h)
+		if headerFields != nil && *headerFields != nil {
+			*headerFields = append(*headerFields, qlog.HeaderField{Name: h.Name, Value: h.Value})
 		}
-		// RFC 9114, section 4.2.2:
-		// The size of a field list is calculated based on the uncompressed size of fields,
-		// including the length of the name and value in bytes plus an overhead of 32 bytes for each field.
+		// RFC 9114 section 4.2.2 counts decoded bytes plus 32 per field.
 		sizeLimit -= len(h.Name) + len(h.Value) + 32
 		if sizeLimit < 0 {
-			return header{}, errHeaderTooLarge
+			return errHeaderTooLarge
 		}
-		// field names need to be lowercase, see section 4.2 of RFC 9114
 		if strings.ToLower(h.Name) != h.Name {
-			return header{}, fmt.Errorf("header field is not lower-case: %s", h.Name)
+			return fmt.Errorf("header field is not lower-case: %s", h.Name)
 		}
 		if !httpguts.ValidHeaderFieldValue(h.Value) {
-			return header{}, fmt.Errorf("invalid header field value for %s: %q", h.Name, h.Value)
+			return fmt.Errorf("invalid header field value for %s", h.Name)
 		}
 		if h.IsPseudo() {
-			if readFirstRegularHeader {
-				// all pseudo headers must appear before regular header fields, see section 4.3 of RFC 9114
-				return header{}, fmt.Errorf("received pseudo header %s after a regular header field", h.Name)
+			if status == nil {
+				return fmt.Errorf("http3: received pseudo header in trailer: %s", h.Name)
 			}
-			var isResponsePseudoHeader bool  // pseudo headers are either valid for requests or for responses
-			var isDuplicatePseudoHeader bool // pseudo headers are allowed to appear exactly once
-			switch h.Name {
-			case ":path":
-				isDuplicatePseudoHeader = hdr.Path != ""
-				hdr.Path = h.Value
-			case ":method":
-				isDuplicatePseudoHeader = hdr.Method != ""
-				hdr.Method = h.Value
-			case ":authority":
-				isDuplicatePseudoHeader = hdr.Authority != ""
-				hdr.Authority = h.Value
-			case ":protocol":
-				isDuplicatePseudoHeader = hdr.Protocol != ""
-				hdr.Protocol = h.Value
-			case ":scheme":
-				isDuplicatePseudoHeader = hdr.Scheme != ""
-				hdr.Scheme = h.Value
-			case ":status":
-				isDuplicatePseudoHeader = hdr.Status != ""
-				hdr.Status = h.Value
-				isResponsePseudoHeader = true
-			default:
-				return header{}, fmt.Errorf("unknown pseudo header: %s", h.Name)
+			if len(headers) > 0 {
+				return fmt.Errorf("received pseudo header %s after a regular header field", h.Name)
 			}
-			if isDuplicatePseudoHeader {
-				return header{}, fmt.Errorf("duplicate pseudo header: %s", h.Name)
+			if h.Name != ":status" {
+				return fmt.Errorf("invalid response pseudo header: %s", h.Name)
 			}
-			if isRequest && isResponsePseudoHeader {
-				return header{}, fmt.Errorf("invalid request pseudo header: %s", h.Name)
+			if *status != 0 {
+				return errors.New("duplicate pseudo header: :status")
 			}
-			if !isRequest && !isResponsePseudoHeader {
-				return header{}, fmt.Errorf("invalid response pseudo header: %s", h.Name)
+			*status, err = header.ResponseStatus(h.Value)
+			if err != nil {
+				return err
 			}
-		} else {
-			if !httpguts.ValidHeaderFieldName(h.Name) {
-				return header{}, fmt.Errorf("invalid header field name: %q", h.Name)
-			}
-			for _, invalidField := range invalidHeaderFields {
-				if h.Name == invalidField {
-					return header{}, fmt.Errorf("invalid header field name: %q", h.Name)
-				}
-			}
-			if h.Name == "te" && h.Value != "trailers" {
-				return header{}, fmt.Errorf("invalid TE header field value: %q", h.Value)
-			}
-			readFirstRegularHeader = true
-			switch h.Name {
-			case "content-length":
-				// Ignore duplicate Content-Length headers.
-				// Fail if the duplicates differ.
-				if !readContentLength {
-					readContentLength = true
-					contentLengthStr = h.Value
-				} else if contentLengthStr != h.Value {
-					return header{}, fmt.Errorf("contradicting content lengths (%s and %s)", contentLengthStr, h.Value)
-				}
-			default:
-				hdr.Headers.Add(h.Name, h.Value)
+			continue
+		}
+		if !httpguts.ValidHeaderFieldName(h.Name) {
+			return fmt.Errorf("invalid header field name: %q", h.Name)
+		}
+		switch h.Name {
+		case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade":
+			return fmt.Errorf("invalid header field name: %q", h.Name)
+		case "te":
+			if h.Value != "trailers" {
+				return fmt.Errorf("invalid TE header field value: %q", h.Value)
 			}
 		}
+		headers.Add(h.Name, h.Value)
 	}
-	if ds.ShouldDump() && len(hdr.Headers) > 0 {
-		ds.DumpResponseHeader([]byte("\r\n"))
-	}
-	hdr.ContentLength = -1
-	if len(contentLengthStr) > 0 {
-		// use ParseUint instead of ParseInt, so that parsing fails on negative values
-		cl, err := strconv.ParseUint(contentLengthStr, 10, 63)
-		if err != nil {
-			return header{}, fmt.Errorf("invalid content length: %w", err)
-		}
-		hdr.Headers.Set("Content-Length", contentLengthStr)
-		hdr.ContentLength = int64(cl)
-	}
-	return hdr, nil
-}
-
-func parseTrailers(decodeFn qpack.DecodeFunc, headerFields *[]qpack.HeaderField) (http.Header, error) {
-	h := make(http.Header)
-	for {
-		hf, err := decodeFn()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, &qpackError{err}
-		}
-		if headerFields != nil {
-			*headerFields = append(*headerFields, hf)
-		}
-		if hf.IsPseudo() {
-			return nil, fmt.Errorf("http3: received pseudo header in trailer: %s", hf.Name)
-		}
-		h.Add(hf.Name, hf.Value)
-	}
-	return h, nil
-}
-
-// updateResponseFromHeaders sets up http.Response as an HTTP/3 response,
-// using the decoded qpack header filed.
-// It is only called for the HTTP header (and not the HTTP trailer).
-// It takes an http.Response as an argument to allow the caller to set the trailer later on.
-func updateResponseFromHeaders(rsp *http.Response, decodeFn qpack.DecodeFunc, sizeLimit int, headerFields *[]qpack.HeaderField, ds dump.Dumpers) error {
-	hdr, err := parseHeaders(decodeFn, false, sizeLimit, headerFields, ds)
-	if err != nil {
-		return err
-	}
-	if hdr.Status == "" {
-		return errors.New("missing :status field")
-	}
-	rsp.Proto = "HTTP/3.0"
-	rsp.ProtoMajor = 3
-	rsp.Header = hdr.Headers
-	processTrailers(rsp)
-	rsp.ContentLength = hdr.ContentLength
-
-	status, err := strconv.Atoi(hdr.Status)
-	if err != nil {
-		return fmt.Errorf("invalid status code: %w", err)
-	}
-	rsp.StatusCode = status
-	rsp.Status = hdr.Status + " " + http.StatusText(status)
 	return nil
 }
 
-// processTrailers initializes the rsp.Trailer map, and adds keys for every announced header value.
-// The Trailer header is removed from the http.Response.Header map.
-// It handles both duplicate as well as comma-separated values for the Trailer header.
-// For example:
-//
-//	Trailer: Trailer1, Trailer2
-//	Trailer: Trailer3
-//
-// Will result in a http.Response.Trailer map containing the keys "Trailer1", "Trailer2", "Trailer3".
-func processTrailers(rsp *http.Response) {
-	rawTrailers, ok := rsp.Header["Trailer"]
-	if !ok {
-		return
+func updateResponseFromHeaders(rsp *http.Response, decodeFn qpack.DecodeFunc, sizeLimit int, headerFields *[]qlog.HeaderField, ds dump.Dumpers) error {
+	headers := make(http.Header)
+	var status int
+	if err := decodeFields(headers, &status, decodeFn, sizeLimit, headerFields, ds); err != nil {
+		return err
 	}
-
-	rsp.Trailer = make(http.Header)
-	for _, rawVal := range rawTrailers {
-		for _, val := range strings.Split(rawVal, ",") {
-			rsp.Trailer[http.CanonicalHeaderKey(textproto.TrimString(val))] = nil
+	if status == 0 {
+		return errors.New("missing :status field")
+	}
+	length, err := header.ResponseLength(headers)
+	if err != nil {
+		return err
+	}
+	if ds.ShouldDump() {
+		ds.DumpResponseHeader([]byte("\r\n"))
+	}
+	rsp.Proto = "HTTP/3.0"
+	rsp.ProtoMajor = 3
+	rsp.Header = headers
+	rsp.Trailer = nil
+	if raw, ok := headers["Trailer"]; ok {
+		rsp.Trailer = make(http.Header)
+		for _, v := range raw {
+			for name := range strings.SplitSeq(v, ",") {
+				if key := textproto.TrimString(name); key != "" {
+					rsp.Trailer[http.CanonicalHeaderKey(key)] = nil
+				}
+			}
 		}
+		delete(headers, "Trailer")
 	}
-	delete(rsp.Header, "Trailer")
+	rsp.ContentLength = length
+	rsp.StatusCode = status
+	rsp.Status = strconv.Itoa(status) + " " + http.StatusText(status)
+	return nil
 }

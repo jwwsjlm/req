@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,6 +15,20 @@ import (
 )
 
 func TestHistoricalRetry(t *testing.T) {
+	for _, declared := range []int64{-1, 0, 1, maxRetryBodyDrainSize, maxRetryBodyDrainSize + 1} {
+		for _, actual := range []int{0, 1, maxRetryBodyDrainSize, maxRetryBodyDrainSize + 1, 1 << 16} {
+			var closed int32
+			body := &trackingBody{Reader: strings.NewReader(strings.Repeat("x", actual)), closed: &closed}
+			closeRetryResponseBody(&Response{Response: &http.Response{ContentLength: declared, Body: body}})
+			want := 0
+			if declared >= 0 && declared <= maxRetryBodyDrainSize {
+				want = min(actual, maxRetryBodyDrainSize)
+			}
+			if got := actual - body.Len(); got != want || closed != 1 {
+				t.Errorf("declared=%d actual=%d drained=%d want=%d closes=%d", declared, actual, got, want, closed)
+			}
+		}
+	}
 	for limit := 0; limit <= 4; limit++ {
 		for failures := 0; failures <= 5; failures++ {
 			for _, before := range []bool{false, true} {
@@ -67,6 +82,48 @@ func TestHistoricalRetry(t *testing.T) {
 					}
 					resp.Body.Close()
 				}
+			}
+		}
+	}
+}
+
+func TestHistoricalRetryOrdering(t *testing.T) {
+	for n := 1; n <= 6; n++ {
+		for match := -1; match < n; match++ {
+			failure := errors.New("attempt failed")
+			ctx, cancel := context.WithCancel(t.Context())
+			var got, want []int
+			c := C().OnBeforeRequest(func(*Client, *Request) error { return failure })
+			r := c.R().SetContext(ctx).SetRetryCount(1).SetRetryFixedInterval(0)
+			for i := 1; i <= n; i++ {
+				r.AddRetryCondition(func(resp *Response, err error) bool {
+					if err != failure || resp.Request.RetryAttempt != 0 {
+						t.Fatal("condition lost original attempt")
+					}
+					got = append(got, i)
+					resp.Err = fmt.Errorf("condition %d: %w", i, resp.Err)
+					return i == match+1
+				}).AddRetryHook(func(resp *Response, err error) {
+					if err != failure || resp.Request.RetryAttempt != 1 {
+						t.Fatal("hook lost original error or attempt")
+					}
+					got = append(got, -i)
+					resp.Err = fmt.Errorf("hook %d: %w", i, resp.Err)
+					cancel()
+				})
+			}
+			for i := n; i >= max(1, match+1); i-- {
+				want = append(want, i)
+			}
+			if match >= 0 {
+				for i := n; i > 0; i-- {
+					want = append(want, -i)
+				}
+			}
+			res, err := r.Get("http://example.test/")
+			cancel()
+			if !slices.Equal(got, want) || err != res.Err || !errors.Is(err, failure) || strings.Count(err.Error(), ": ") != len(want) {
+				t.Fatalf("n=%d match=%d got=%v want=%v err=%v", n, match, got, want, err)
 			}
 		}
 	}

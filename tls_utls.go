@@ -76,6 +76,10 @@ func (t *Transport) bindTLSFingerprint() {
 		// ServerName 推导限制在当前握手内。
 		baseConfig := cloneTLSConfig(t.TLSClientConfig)
 		uconfig := tlsConfigToUTLS(baseConfig, endpointHost)
+		onlyHTTP1, _ := ctx.Value(onlyHTTP1Key{}).(bool)
+		if onlyHTTP1 {
+			uconfig.NextProtos = []string{"http/1.1"}
+		}
 		clientHelloID := profile.clientHelloID
 		apply := profile.apply
 		presetPrepared := clientHelloID == utls.HelloGolang
@@ -112,6 +116,14 @@ func (t *Transport) bindTLSFingerprint() {
 		if !presetPrepared {
 			if err := prepareUTLSRenegotiationPolicy(uconn, utls.RenegotiationSupport(baseConfig.Renegotiation)); err != nil {
 				return nil, nil, err
+			}
+		}
+		// Presets can override NextProtos. Keep the negotiated protocol usable by the connection.
+		if onlyHTTP1 {
+			for i, ext := range uconn.Extensions {
+				if _, ok := ext.(*utls.ALPNExtension); ok {
+					uconn.Extensions[i] = &utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}}
+				}
 			}
 		}
 		if err := uconn.HandshakeContext(ctx); err != nil {
