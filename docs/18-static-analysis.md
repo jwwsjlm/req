@@ -25,7 +25,7 @@
 
 Staticcheck 首轮主模块报告 53 项，独立 tracing 示例另有 1 项。处理结果：
 
-- 删除确认无引用的 HTTP/2 goroutine 调试链、旧拨号包装文件、闲置 buffer pool、HTTP/2 错误包装和空函数、Request 私有字段、HTTP/3 空壳 body 类型、没有接入运行时的 GODEBUG 更新链。删除前同时检查 GitNexus 与全仓文本引用。
+- 删除确认无引用的 HTTP/2 goroutine 调试链、旧拨号包装文件、闲置 buffer pool、HTTP/2 错误包装和空函数、Request 私有字段、HTTP/3 空壳 body 类型、没有接入运行时的 GODEBUG 更新链。删除前检查了调用关系与全仓文本引用。
 - 简化恒假的 int32 上界比较，保留负数验证；直接返回 Header 排除表结果；使用 `time.Since`；移除冗余布尔比较和空 `return`。
 - 保留 8 处旧 TLS 字段和 `http.Request.Cancel` 的兼容行为，逐行使用有原因的 `//lint:ignore SA1019`。没有禁用整个检查类别，也没有为消除弃用提示而删掉旧调用方仍可使用的取消行为或更改自定义 TLS 连接的 ALPN 判断。
 - 两处测试专门验证非规范化 Header 的大小写，因此用逐行 `SA1008` 例外保留原断言；把这些 key 改为规范化写法会破坏测试目的。

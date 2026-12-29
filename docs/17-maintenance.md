@@ -11,7 +11,7 @@
 | 2026-08-24，[fdf73b1](https://github.com/jwwsjlm/req/commit/fdf73b1) | uTLS 保留 SNI、mTLS、验证回调、会话缓存等标准配置；Clone 隔离；随机 ALPN/NoALPN、固定 seed、严格 ClientHello 导入 | 指纹 spec 仍决定 ClientHello 形状；HTTP/3 继续走 Go TLS 与 QUIC |
 | 2026-08-24，[262eb12](https://github.com/jwwsjlm/req/commit/262eb12)、[0173637](https://github.com/jwwsjlm/req/commit/0173637) | 增加新手指南与双语 API 注释，明确基准指标方向 | `ns/op`、`B/op`、`allocs/op` 均越低越好 |
 | 2026-08-30，[8bd12e4](https://github.com/jwwsjlm/req/commit/8bd12e4) | 删除冗余包装层与旧别名，43 个文件净减少 3,189 行 | **存在 API 不兼容变更**：使用 `C()`、`T()`、`Client.R()`；Transport 设置通过 `client.Transport`；详见[已移除的兼容 API](14-migration-compatibility.md#已移除的兼容-api) |
-| 2026-10-03，本轮未发布维护 | 替换 Brotli 解压器，更新所有 7 个模块实际使用的依赖，精简内部代码，修复独立示例并纳入 CI，建立 GitNexus 索引 | 本轮不再删除公开 API；示例的本地 `replace` 保持指向当前 checkout |
+| 2026-10-03，本轮未发布维护 | 替换 Brotli 解压器，更新所有 7 个模块实际使用的依赖，精简内部代码，修复独立示例并纳入 CI | 本轮不再删除公开 API；示例的本地 `replace` 保持指向当前 checkout |
 
 历史性能数据的环境、基线和复现命令见[性能与稳定性](12-performance-stability.md)。
 
@@ -53,7 +53,7 @@ Reader 保持首次读取时初始化，允许 transport 在读取前包装底�
 
 ## Ponytail 审计与执行结果
 
-审计范围包括主模块、内部协议实现、辅助包与 6 个示例模块；用 GitNexus 查找依赖和无调用候选，再用源码检索核实。图谱中没有入边的公开 API、回调和接口方法没有因此被当成死代码删除。
+审计覆盖主模块、内部协议实现、辅助包与 6 个示例模块。删除代码前复查了调用关系和源码引用，保留了可能由外部调用的公开 API、回调和接口方法。
 
 - `delete:` 删除示例中已无使用者的 CycleTLS、fhttp、uquic 等历史依赖声明及校验记录；替代：`go mod tidy`。[示例模块](../examples/)
 - `delete:` 删除无引用的 HTTP/2 `sorterPool`、`sorter` 及方法、`httpCodeString`、`bodyAllowedForStatus`；替代：无。实际 Header 排序仍由现有实现处理。[http2.go](../internal/http2/http2.go)
@@ -89,7 +89,7 @@ Chrome 152 的 trust-anchor 列表取自 surf 所记录的 Google Chrome 桌面�
 
 上游修复参考：[surf per-connection shuffle](https://github.com/enetx/surf/commit/7da0502899af06f8318f95e632797cb2ac0c6c20)、[resty BaseURL](https://github.com/go-resty/resty/pull/1191)、[resty 内存所有权](https://github.com/go-resty/resty/pull/1202)、[resty Digest](https://github.com/go-resty/resty/pull/1203)。surf 配置数据的 MIT notice 已保留在根目录 `THIRD_PARTY_NOTICES.md`。
 
-## 用代码图谱定位实现
+## 请求流程与代码入口
 
 下图是概念流程；重试、重定向和 transport 内部连接重试各有独立条件。
 
@@ -118,19 +118,6 @@ flowchart TD
 | 浏览器 profile、TLS 配置转换 | [client_impersonate.go](../client_impersonate.go)、[tls_fingerprint.go](../tls_fingerprint.go)、[tls_utls.go](../tls_utls.go) |
 | DNS、代理、重定向和认证 | [dns.go](../dns.go)、[internal/socks](../internal/socks/)、[redirect.go](../redirect.go)、[digest.go](../digest.go) |
 | trace 和 dump | [trace.go](../trace.go)、[dump.go](../dump.go)、[internal/dump](../internal/dump/) |
-
-GitNexus 已注册本地仓库 `req`，索引保存在忽略提交的 `.gitnexus/`。新 checkout 先运行 `npx gitnexus analyze --skip-skills --no-stats`；已有 runner 时可用：
-
-```sh
-node .gitnexus/run.cjs status
-node .gitnexus/run.cjs analyze --index-only
-node .gitnexus/run.cjs impact NewBrotliReader --direction upstream --repo .
-node .gitnexus/run.cjs detect-changes --scope all --repo .
-```
-
-MCP 可以使用 `query` 定位流程、`context` 查看符号、`impact` 检查调用者。Brotli 的构造链连接三个协议，因此图谱给出的影响级别为 HIGH；接口 `Read`/`Close` 的静态调用解析存在缺口，仍需结合源码和测试。索引时也有调用候选与流程数量截断，缺少图边不能证明代码无用。
-
-本次尝试了 `gitnexus wiki --provider codex --lang chinese`，但本机 CLI 的模型路由返回 404，未成功自动生成 Wiki。本页由本次代码审阅结合 GitNexus 图谱整理，并并入现有中文 Wiki。修复本机模型配置后，可用该命令在 `.gitnexus/wiki/` 生成独立版本；不要直接覆盖已有专题文档。
 
 ## 验证
 
